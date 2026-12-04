@@ -30,3 +30,9 @@ pr-run-mode = "plan"
 checksum = "sha256"
 install-updater = false
 publish-jobs = []
+
+# dist's default runner for this target (macos-14) is no longer offered by GitHub:
+# the job died with "The configuration 'macos-14-arm64-us-default' is not supported"
+# and the release was never created (v0.3.1 and the first v0.4.0 run).
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-latest"
