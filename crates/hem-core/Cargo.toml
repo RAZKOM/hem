@@ -14,7 +14,6 @@ serde.workspace = true
 serde_json.workspace = true
 memchr.workspace = true
 regex.workspace = true
-rayon.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true

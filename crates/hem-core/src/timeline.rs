@@ -145,10 +145,10 @@ impl Histogram {
             return Vec::new();
         }
         let mut out = vec![[0u32; Level::COUNT + 1]; n];
-        for b in 0..used {
+        for (b, counts) in self.counts.iter().take(used).enumerate() {
             let cell = (b * n / used).min(n - 1);
-            for (k, slot) in out[cell].iter_mut().enumerate() {
-                *slot = slot.saturating_add(self.counts[b][k]);
+            for (slot, count) in out[cell].iter_mut().zip(counts) {
+                *slot = slot.saturating_add(*count);
             }
         }
         out
