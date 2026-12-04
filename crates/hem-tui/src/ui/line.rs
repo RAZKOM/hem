@@ -116,7 +116,12 @@ pub fn segments(
     let mut i = 0;
     while i < lim {
         let b = line[i];
-        if b == b'"' || (b == b'\'' && format == Format::Plain) {
+        // A single quote only opens a string where a word could not continue:
+        // the one in `can't` is an apostrophe, and painting everything up to
+        // the next apostrophe on the line as a string is wrong.
+        let opens = b == b'"'
+            || (b == b'\'' && format == Format::Plain && (i == 0 || !is_word(line[i - 1])));
+        if opens {
             let q = b;
             let mut j = i + 1;
             while j < lim && line[j] != q {
@@ -125,7 +130,9 @@ pub fn segments(
                 }
                 j += 1;
             }
-            if j < lim {
+            // Likewise the closing single quote must end a word.
+            let closes = q == b'"' || j + 1 >= lim || !is_word(line[j + 1]);
+            if j < lim && closes {
                 // Key if followed by ':' (JSON).
                 let mut k = j + 1;
                 while k < lim && line[k] == b' ' {
@@ -171,7 +178,25 @@ pub fn segments(
             {
                 e += 1;
             }
-            while e > s && matches!(line[e - 1], b'.' | b',' | b')' | b';') {
+            // Punctuation after a URL belongs to the sentence or the markup
+            // around it. A closing bracket stays when the URL opened it
+            // (`https://x.io/a_(b)`).
+            while e > s {
+                let url = &line[s..e];
+                let unopened = |open: u8, close: u8| {
+                    url.iter().filter(|&&b| b == close).count()
+                        > url.iter().filter(|&&b| b == open).count()
+                };
+                let trailing = match line[e - 1] {
+                    b'.' | b',' | b';' | b':' | b'!' | b'?' | b'*' | b'`' => true,
+                    b')' => unopened(b'(', b')'),
+                    b']' => unopened(b'[', b']'),
+                    b'}' => unopened(b'{', b'}'),
+                    _ => false,
+                };
+                if !trailing {
+                    break;
+                }
                 e -= 1;
             }
             paint(&mut map, s, e, Kind::Url);
@@ -273,6 +298,37 @@ mod tests {
         assert!(k.contains(&("https://x.io/a".into(), Kind::Url)));
         assert!(k.contains(&("user".into(), Kind::Key)));
         assert!(k.contains(&("\"bob\"".into(), Kind::Str)));
+    }
+
+    #[test]
+    fn apostrophes_are_not_quotes() {
+        let k = kinds(b"can't reach db, won't retry", Format::Plain);
+        assert!(k.iter().all(|(_, kind)| *kind != Kind::Str), "{k:?}");
+        let k = kinds(b"user 'bob' said it's fine", Format::Plain);
+        assert!(k.contains(&("'bob'".into(), Kind::Str)), "{k:?}");
+        assert_eq!(k.iter().filter(|(_, kind)| *kind == Kind::Str).count(), 1);
+    }
+
+    #[test]
+    fn urls_end_before_trailing_punctuation() {
+        let url = |line: &[u8]| {
+            kinds(line, Format::Plain)
+                .into_iter()
+                .find(|(_, kind)| *kind == Kind::Url)
+                .map(|(text, _)| text)
+        };
+        assert_eq!(
+            url(b"see **[docs](https://x.io/docs).**").as_deref(),
+            Some("https://x.io/docs")
+        );
+        assert_eq!(
+            url(b"(see https://x.io/a_(b)) ok").as_deref(),
+            Some("https://x.io/a_(b)")
+        );
+        assert_eq!(
+            url(b"is it https://x.io/q?a=1?").as_deref(),
+            Some("https://x.io/q?a=1")
+        );
     }
 
     #[test]

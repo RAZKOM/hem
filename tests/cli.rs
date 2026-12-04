@@ -108,6 +108,97 @@ fn collapse_flag_adds_counts() {
 }
 
 #[test]
+fn collapse_never_hides_a_change_of_level() {
+    let dir = tempfile::tempdir().unwrap();
+    // nginx: the 502 has the same shape as the 200s around it.
+    let p = dir.path().join("access.log");
+    let mut text = String::new();
+    for i in 0..9 {
+        let status = if i == 5 { 502 } else { 200 };
+        text.push_str(&format!(
+            "10.0.0.1 - - [13/Oct/2026:13:55:{i:02} +0000] \"GET /api HTTP/1.1\" {status} 512 \"-\" \"curl\"\n"
+        ));
+    }
+    std::fs::write(&p, text).unwrap();
+    let (code, out, err) = run(&[p.to_str().unwrap(), "--collapse", "--plain"]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with("×5 "), "{out}");
+    assert!(lines[1].contains(" 502 "), "{out}");
+    assert!(lines[2].starts_with("×3 "), "{out}");
+
+    // pino: numeric levels are masked like any other number.
+    let p = dir.path().join("app.log");
+    let mut text = String::new();
+    for i in 0..6 {
+        let level = if i == 3 { 50 } else { 30 };
+        text.push_str(&format!(
+            "{{\"level\":{level},\"time\":17918857{i:02}000,\"msg\":\"job finished\"}}\n"
+        ));
+    }
+    std::fs::write(&p, text).unwrap();
+    let (code, out, err) = run(&[p.to_str().unwrap(), "--collapse", "--plain"]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[1].contains("\"level\":50"), "{out}");
+}
+
+#[test]
+fn times_to_the_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("cron.log");
+    std::fs::write(
+        &p,
+        "2026-10-13 10:29 INFO one\n2026-10-13 10:30 INFO two\n2026-10-13 10:31 INFO three\n",
+    )
+    .unwrap();
+    let (code, out, err) = run(&[
+        p.to_str().unwrap(),
+        "--since",
+        "2026-10-13 10:30",
+        "--plain",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.starts_with("2026-10-13 10:30 INFO two"), "{out}");
+}
+
+#[test]
+fn a_file_name_with_brackets_is_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("app[1].log");
+    std::fs::write(&p, "INFO hello\n").unwrap();
+    let (code, out, err) = run(&[p.to_str().unwrap(), "--plain"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "INFO hello\n");
+}
+
+#[test]
+fn debug_flag_does_not_swallow_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.log");
+    let b = dir.path().join("b.log");
+    std::fs::write(&a, "INFO from a\n").unwrap();
+    std::fs::write(&b, "INFO from b\n").unwrap();
+    let out = hem()
+        .args([
+            "--plain",
+            "--debug",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+        ])
+        .env("NO_COLOR", "1")
+        .current_dir(dir.path())
+        .output()
+        .expect("run hem");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("from a") && text.contains("from b"), "{text}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "INFO from a\n");
+}
+
+#[test]
 fn stdin_source() {
     let mut child = hem()
         .args(["--level", "warn", "--plain"])

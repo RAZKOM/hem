@@ -244,28 +244,44 @@ fn logfmt_value(line: &[u8], i: usize) -> (String, usize) {
 /// Fetch the raw (unescaped, unquoted) bytes of a logfmt value.
 pub fn logfmt_get<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let kb = key.as_bytes();
+    // Walk the pairs the way `logfmt_fields` does, so that `user=` inside
+    // an earlier quoted value (`msg="retry user=bob failed" user=alice`) is
+    // not taken for the field.
     let mut i = 0;
-    while i + kb.len() < line.len() {
-        let at_start = i == 0 || line[i - 1].is_ascii_whitespace();
-        if at_start && &line[i..i + kb.len()] == kb && line.get(i + kb.len()) == Some(&b'=') {
-            let vs = i + kb.len() + 1;
-            if line.get(vs) == Some(&b'"') {
-                let mut j = vs + 1;
-                while j < line.len() && line[j] != b'"' {
-                    if line[j] == b'\\' {
-                        j += 1;
-                    }
+    while i < line.len() {
+        while i < line.len() && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let ks = i;
+        while i < line.len() && line[i] != b'=' && !line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= line.len() || line[i] != b'=' {
+            continue;
+        }
+        let wanted = &line[ks..i] == kb;
+        let vs = i + 1;
+        let (start, end, next) = if line.get(vs) == Some(&b'"') {
+            let mut j = vs + 1;
+            while j < line.len() && line[j] != b'"' {
+                if line[j] == b'\\' {
                     j += 1;
                 }
-                return Some(&line[vs + 1..j.min(line.len())]);
+                j += 1;
             }
+            let end = j.min(line.len());
+            (vs + 1, end, (end + 1).min(line.len()))
+        } else {
             let mut j = vs;
             while j < line.len() && !line[j].is_ascii_whitespace() {
                 j += 1;
             }
-            return Some(&line[vs..j]);
+            (vs, j, j)
+        };
+        if wanted {
+            return Some(&line[start..end]);
         }
-        i += 1;
+        i = next;
     }
     None
 }

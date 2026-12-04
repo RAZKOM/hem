@@ -675,3 +675,529 @@ fn source_picker_filters_as_you_type() {
     assert_eq!(app.tabs.len(), 119);
     assert!(app.tabs.iter().all(|t| t.name != "api-0.log"));
 }
+
+// --- Regression tests for the TUI review fixes --------------------------
+
+fn app_from(
+    sources: Vec<Source>,
+    config: Config,
+    collapse: bool,
+    follow: bool,
+    filter: hem_core::filter::FilterSpec,
+) -> App {
+    let opts = RunOptions {
+        sources,
+        merge: false,
+        config,
+        config_path: None,
+        ascii: false,
+        mouse: true,
+        theme: None,
+        initial_filter: filter,
+        follow,
+        collapse: Some(collapse),
+        debug_log: None,
+        session_name: None,
+        session: None,
+    };
+    let app = App::new(opts).expect("app");
+    wait_view(&app);
+    app
+}
+
+/// Render and also return where the terminal cursor was left.
+fn render_with_cursor(app: &mut App, w: u16, h: u16) -> (Vec<String>, (u16, u16)) {
+    let backend = TestBackend::new(w, h);
+    let mut term = Terminal::new(backend).expect("terminal");
+    term.draw(|f| ui::render(app, f)).expect("draw");
+    let pos = term.get_cursor_position().expect("cursor");
+    let buf = term.backend().buffer().clone();
+    let lines = (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| {
+                    buf.cell((x, y))
+                        .map(|c| c.symbol().to_string())
+                        .unwrap_or_default()
+                })
+                .collect::<String>()
+        })
+        .collect();
+    (lines, (pos.x, pos.y))
+}
+
+fn click(app: &mut App, x: u16, y: u16) {
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+fn hit_rect(app: &App, want: impl Fn(&hem_tui::app::Hit) -> bool) -> ratatui::layout::Rect {
+    app.hits
+        .iter()
+        .find(|(_, h)| want(h))
+        .map(|(r, _)| *r)
+        .expect("hit region")
+}
+
+/// Tick until the rebuilt view is complete and the cursor has been placed.
+fn settle(app: &mut App) {
+    let start = Instant::now();
+    loop {
+        app.tick();
+        if app.tab().view.is_complete() && app.tab().pending_anchor.is_none() {
+            app.tick();
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Lines far wider than the test terminals, each with an end marker.
+fn wide_log(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!(
+            "2026-10-13 10:{:02}:{:02}.000 INFO  request {i} handled by a worker with a message \
+             long enough to wrap over several terminal lines when the pane is sixty columns \
+             wide, end=ROW{i}END\n",
+            (i / 60) % 60,
+            i % 60
+        ));
+    }
+    s
+}
+
+fn cursor_row_drawn(app: &App) -> bool {
+    let t = app.tab();
+    t.last_visible.iter().any(|(r, _, _)| *r == t.cursor)
+}
+
+#[test]
+fn wrapped_rows_keep_the_cursor_and_the_last_line_on_screen() {
+    // Scrolling used to count one terminal line per row, so with wrapping
+    // the cursor walked off the bottom and `G` did not show the last line.
+    let mut app = app_with(&wide_log(200), false);
+    let _ = render(&mut app, 60, 24);
+    key(&mut app, 'w');
+    let _ = render(&mut app, 60, 24);
+    for i in 1..=40 {
+        key(&mut app, 'j');
+        let lines = render(&mut app, 60, 24);
+        assert!(cursor_row_drawn(&app), "cursor off screen after {i} rows");
+        assert!(
+            joined(&lines).contains(&format!("ROW{i}END")),
+            "row {i} cut off:\n{}",
+            joined(&lines)
+        );
+    }
+    key(&mut app, 'G');
+    let lines = render(&mut app, 60, 24);
+    assert_eq!(app.tab().cursor, 199);
+    assert!(joined(&lines).contains("ROW199END"), "{}", joined(&lines));
+    // A page is what was on screen, not the pane height in rows.
+    key(&mut app, 'g');
+    let _ = render(&mut app, 60, 24);
+    let shown = app.tab().last_visible.len();
+    key_code(&mut app, KeyCode::PageDown);
+    assert_eq!(app.tab().cursor, shown);
+}
+
+#[test]
+fn follow_with_wrapping_shows_the_newest_line() {
+    let src = Source::from_bytes("grow.log", wide_log(100).into_bytes());
+    let mut config = Config::default();
+    config.defaults.wrap = true;
+    let mut app = app_from(vec![src.clone()], config, false, true, Default::default());
+    let _ = render(&mut app, 60, 24);
+    app.tick();
+    src.append_bytes(b"2026-10-13 11:00:00.000 INFO  the newest line\n");
+    let start = Instant::now();
+    while app.tab().len() < 101 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.tick();
+    let lines = render(&mut app, 60, 24);
+    assert_eq!(app.tab().cursor, 100);
+    assert!(
+        joined(&lines).contains("the newest line"),
+        "{}",
+        joined(&lines)
+    );
+}
+
+#[test]
+fn expanded_run_keeps_the_cursor_on_screen_and_says_what_is_left() {
+    let mut s = String::new();
+    for i in 0..600 {
+        s.push_str(&format!(
+            "2026-10-13 10:{:02}:{:02}.000 ERROR connection reset by peer\n",
+            (i / 60) % 60,
+            i % 60
+        ));
+    }
+    for i in 0..50 {
+        let word = ["alpha", "beta gamma", "delta epsilon zeta", "eta"][i % 4];
+        s.push_str(&format!("2026-10-13 11:00:{i:02}.000 INFO  {word}\n"));
+    }
+    let mut app = app_with(&s, true);
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.tab().view.row(0).map(|r| r.count()), Some(600));
+    key(&mut app, 'x');
+    let _ = render(&mut app, 100, 24);
+    // The expanded run fills the pane; moving on must scroll past it.
+    key(&mut app, 'j');
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.tab().cursor, 1);
+    assert!(cursor_row_drawn(&app));
+    // Only the first 500 lines of a run are listed; the rest is announced.
+    key(&mut app, 'k');
+    let lines = render(&mut app, 100, 520);
+    assert!(joined(&lines).contains("100 more"), "hint missing");
+}
+
+#[test]
+fn clicks_do_not_reach_through_a_modal() {
+    let sources = vec![
+        Source::from_bytes("a.log", SAMPLE.as_bytes().to_vec()),
+        Source::from_bytes("b.log", SAMPLE.as_bytes().to_vec()),
+    ];
+    let mut app = app_from(sources, Config::default(), false, false, Default::default());
+    key(&mut app, 'l');
+    wait_view(&app);
+    let _ = render(&mut app, 80, 24);
+    let tab = hit_rect(&app, |h| matches!(h, hem_tui::app::Hit::Tab(1)));
+    let chip = hit_rect(&app, |h| matches!(h, hem_tui::app::Hit::Chip(0)));
+    // Help covers the whole 80x24 screen, tab bar and filter bar included.
+    key(&mut app, '?');
+    let _ = render(&mut app, 80, 24);
+    click(&mut app, tab.x + 1, tab.y);
+    assert_eq!(app.active, 0, "the click switched tabs under the modal");
+    assert!(app.modal.is_some());
+    click(&mut app, chip.x + 1, chip.y);
+    assert!(app.tab().filter.min_level.is_some(), "chip removed");
+    assert!(app.modal.is_some());
+
+    // A click outside the box closes the modal and does nothing else.
+    let mut app = app_with(SAMPLE, false);
+    key(&mut app, ',');
+    let _ = render(&mut app, 120, 40);
+    let row = hit_rect(&app, |h| matches!(h, hem_tui::app::Hit::Row(3)));
+    click(&mut app, row.x + 1, row.y);
+    assert!(app.modal.is_none());
+    assert_eq!(app.tab().cursor, 0);
+    // Items inside the box still work.
+    key(&mut app, ',');
+    let _ = render(&mut app, 120, 40);
+    let item = hit_rect(&app, |h| matches!(h, hem_tui::app::Hit::ModalItem(3)));
+    let wrap = app.tab().wrap;
+    click(&mut app, item.x + 1, item.y);
+    assert_ne!(app.tab().wrap, wrap);
+    assert!(app.modal.is_some());
+}
+
+/// 2000 lines, an "ERROR timeout" every hundred.
+fn sparse_errors() -> String {
+    let mut s = String::new();
+    for i in 0..2000 {
+        let what = if i % 100 == 7 {
+            "ERROR timeout"
+        } else {
+            "INFO  ok"
+        };
+        s.push_str(&format!(
+            "2026-10-13 10:{:02}:{:02}.000 {what} line {i}\n",
+            (i / 60) % 60,
+            i % 60
+        ));
+    }
+    s
+}
+
+#[test]
+fn a_filter_fixed_after_matching_nothing_does_not_strand_the_cursor() {
+    // An empty view has no row to anchor on.  The cursor used to keep its
+    // old index, far past the end of the next (shorter) view, which then
+    // drew a single row and nothing else.
+    let mut app = app_with(&sparse_errors(), false);
+    let _ = render(&mut app, 100, 30);
+    app.goto("1990");
+    let _ = render(&mut app, 100, 30);
+    type_text(&mut app, "&tiemout");
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 0);
+    let _ = render(&mut app, 100, 30);
+    // Fix the typo in the filter editor.
+    key(&mut app, 'F');
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut app, "timeout");
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 20);
+    let lines = render(&mut app, 100, 30);
+    let body = joined(&lines);
+    // Back near where it was: the last match, with its neighbours above.
+    assert_eq!(app.tab().cursor, 19);
+    assert!(cursor_row_drawn(&app));
+    assert!(body.contains("line 1907"), "{body}");
+    assert!(body.contains("line 1807"), "{body}");
+    assert!(lines[29].contains("line 1,908"), "{}", lines[29]);
+}
+
+#[test]
+fn closing_a_tab_before_the_active_one_keeps_the_active_tab() {
+    let sources = ["a.log", "b.log", "c.log", "d.log"]
+        .iter()
+        .map(|n| Source::from_bytes(*n, SAMPLE.as_bytes().to_vec()))
+        .collect();
+    let mut app = app_from(sources, Config::default(), false, false, Default::default());
+    key_code(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab().name, "b.log");
+    key(&mut app, 'S');
+    key_code(&mut app, KeyCode::Up);
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    key_code(&mut app, KeyCode::Esc);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.tab().name, "b.log");
+}
+
+#[test]
+fn filter_editor_enter_on_the_level_row_applies() {
+    let mut app = app_with(SAMPLE, false);
+    key(&mut app, 'F');
+    for _ in 0..3 {
+        key_code(&mut app, KeyCode::Tab);
+    }
+    for _ in 0..4 {
+        key_code(&mut app, KeyCode::Right); // trace, debug, info, warn
+    }
+    key_code(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none(), "Enter changed the level instead");
+    assert_eq!(app.tab().filter.min_level, Some(hem_core::Level::Warn));
+}
+
+#[test]
+fn detail_star_works_on_a_structured_line_in_a_plain_source() {
+    let text = "\
+2026-10-13 10:02:11.204 INFO  server started on :8080
+2026-10-13 10:02:14.880 WARN  slow query (812ms)
+{\"time\":\"2026-10-13T10:02:15Z\",\"level\":\"error\",\"msg\":\"boom\",\"request_id\":\"abc123\"}
+2026-10-13 10:02:16.100 INFO  user bob logged in from 10.0.0.12
+2026-10-13 10:02:17.300 DEBUG cache miss key=orders:42
+2026-10-13 10:02:19.700 FATAL disk quota exceeded
+";
+    let mut app = app_with(text, false);
+    key(&mut app, 'j');
+    key(&mut app, 'j');
+    key_code(&mut app, KeyCode::Enter);
+    let body = joined(&render(&mut app, 100, 30));
+    assert!(body.contains("request_id"), "{body}");
+    // Tab stops at the last field instead of running past it.
+    for _ in 0..10 {
+        key_code(&mut app, KeyCode::Tab);
+    }
+    let fields = match &app.modal {
+        Some(hem_tui::modal::Modal::Detail {
+            row,
+            selected_field,
+            ..
+        }) => {
+            let fields = app.detail_fields(*row);
+            assert_eq!(*selected_field, fields.len() - 1);
+            fields
+        }
+        other => panic!("detail modal expected, got {other:?}"),
+    };
+    key(&mut app, '*');
+    let want = &fields.last().expect("fields").1;
+    assert_eq!(
+        app.tab().highlight.as_ref().map(|m| m.text.as_str()),
+        Some(want.as_str())
+    );
+}
+
+#[test]
+fn prompt_patterns_are_read_like_the_filter_editor_reads_them() {
+    let text = "alpha a.b one\nbeta axb two\nalpha a.b x123y\nalpha a.b x.*y literal\n";
+    // With "literal" on, a pattern typed at the prompt is literal too, so
+    // the filter editor and a saved session rebuild the same filter.
+    let spec = hem_core::filter::FilterSpec {
+        include: vec!["a.b".into()],
+        literal: true,
+        ..Default::default()
+    };
+    let src = Source::from_bytes("app.log", text.as_bytes().to_vec());
+    let mut app = app_from(vec![src], Config::default(), false, false, spec);
+    assert_eq!(app.tab().len(), 3);
+    type_text(&mut app, "&x.*y");
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 1);
+    key(&mut app, 'F');
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 1, "apply without edits changed the filter");
+
+    // `&&` separates entries at the prompt as it does in the editor.
+    let mut app = app_with("if x && y then\nonly x\nonly y\nx and y\n", false);
+    type_text(&mut app, "&x && y");
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().filter.spec.include, vec!["x", "y"]);
+    assert_eq!(app.tab().len(), 3);
+    key(&mut app, 'F');
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 3);
+}
+
+#[test]
+fn pins_are_reported_hidden_when_nothing_matches() {
+    let mut app = app_with(&long_log(), false);
+    key(&mut app, 'j');
+    key(&mut app, 'p');
+    type_text(&mut app, "&zzzzzz");
+    key_code(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 0);
+    let body = joined(&render(&mut app, 100, 30));
+    assert!(body.contains("filtered out"), "{body}");
+    app.notices.clear();
+    key(&mut app, ']');
+    let notice = app
+        .notices
+        .back()
+        .map(|n| n.text.clone())
+        .unwrap_or_default();
+    assert!(notice.contains("hidden by the current filters"), "{notice}");
+}
+
+#[test]
+fn scrolling_past_the_end_does_not_have_to_be_undone() {
+    // Help.
+    let mut app = app_with(SAMPLE, false);
+    key(&mut app, '?');
+    for _ in 0..300 {
+        key(&mut app, 'j');
+    }
+    let bottom = render(&mut app, 80, 24);
+    key(&mut app, 'k');
+    let up_one = render(&mut app, 80, 24);
+    assert_ne!(bottom, up_one, "one step up from the end did nothing");
+
+    // Detail.
+    let mut app = app_with(&long_log(), false);
+    key_code(&mut app, KeyCode::Enter);
+    for _ in 0..50 {
+        key_code(&mut app, KeyCode::PageDown);
+    }
+    let _ = render(&mut app, 80, 12);
+    match &app.modal {
+        Some(hem_tui::modal::Modal::Detail { scroll, .. }) => assert!(*scroll < 30, "{scroll}"),
+        other => panic!("detail modal expected, got {other:?}"),
+    }
+
+    // Sideways: stops where the longest line on screen ends.
+    let mut app = app_with(&wide_log(20), false);
+    let _ = render(&mut app, 60, 24);
+    for _ in 0..200 {
+        key_code(&mut app, KeyCode::Right);
+        let _ = render(&mut app, 60, 24);
+    }
+    let lines = render(&mut app, 60, 24);
+    assert!(app.tab().hscroll < 300, "{}", app.tab().hscroll);
+    assert!(joined(&lines).contains("ROW0END"), "{}", joined(&lines));
+    // Lines that fit do not scroll at all.
+    let mut app = app_with(SAMPLE, false);
+    let _ = render(&mut app, 100, 20);
+    key_code(&mut app, KeyCode::Right);
+    assert_eq!(app.tab().hscroll, 0);
+}
+
+#[test]
+fn palette_cursor_follows_the_input_cursor() {
+    let mut app = app_with(SAMPLE, false);
+    key(&mut app, ':');
+    type_text(&mut app, "wrap");
+    let (_, end) = render_with_cursor(&mut app, 100, 30);
+    key_code(&mut app, KeyCode::Left);
+    key_code(&mut app, KeyCode::Left);
+    let (_, moved) = render_with_cursor(&mut app, 100, 30);
+    assert_eq!((moved.0 + 2, moved.1), end);
+}
+
+#[test]
+fn status_bar_hints_are_clickable_over_their_whole_text() {
+    let mut app = app_with(SAMPLE, false);
+    let lines = render(&mut app, 100, 20);
+    let status: Vec<char> = lines[19].chars().collect();
+    let find = |needle: &str| {
+        let n: Vec<char> = needle.chars().collect();
+        status
+            .windows(n.len())
+            .position(|w| w == n.as_slice())
+            .expect("hint text") as u16
+    };
+    let help = "? / F1 help";
+    let palette = ": / Ctrl+p commands";
+    let (help_at, palette_at) = (find(help), find(palette));
+    for dx in 0..help.chars().count() as u16 {
+        let mut app = app_with(SAMPLE, false);
+        let _ = render(&mut app, 100, 20);
+        click(&mut app, help_at + dx, 19);
+        let title = app.modal.as_ref().map(|m| m.title());
+        assert_eq!(
+            title.as_deref(),
+            Some("Help"),
+            "column {dx} of the help hint"
+        );
+    }
+    for dx in [0, 4, palette.chars().count() as u16 - 1] {
+        let mut app = app_with(SAMPLE, false);
+        let _ = render(&mut app, 100, 20);
+        click(&mut app, palette_at + dx, 19);
+        let title = app.modal.as_ref().map(|m| m.title());
+        assert_eq!(title.as_deref(), Some("Command palette"), "column {dx}");
+    }
+}
+
+#[test]
+fn prompt_scrolls_wide_characters_by_columns() {
+    // 22 double-width characters in a field 36 columns wide.
+    let text = "日本語のログを検索する文字列がとても長い場合";
+    let mut app = app_with(SAMPLE, false);
+    key(&mut app, '/');
+    type_text(&mut app, text);
+    let (lines, (cx, cy)) = render_with_cursor(&mut app, 40, 12);
+    let row: Vec<char> = lines[cy as usize].chars().collect();
+    // The cursor sits right after the last character (two cells wide).
+    let last = row
+        .iter()
+        .rposition(|c| *c == '合')
+        .expect("last char shown") as u16;
+    assert_eq!(cx, last + 2, "{}", lines[cy as usize]);
+    // And the field is used: no more was scrolled away than needed.
+    let shown = row.iter().filter(|c| text.contains(**c)).count();
+    assert!(shown >= 17, "only {shown} characters shown");
+}
+
+#[test]
+fn colour_codes_in_a_log_are_not_drawn() {
+    let log = "\x1b[2m2026-10-13 10:02:11\x1b[0m \x1b[32mINFO\x1b[0m server started\n\
+               \x1b[2m2026-10-13 10:02:12\x1b[0m \x1b[1;31mERROR\x1b[0m connection reset\n";
+    let mut app = app_with(log, false);
+    settle(&mut app);
+    let body = joined(&render(&mut app, 80, 10));
+    assert!(
+        body.contains("2026-10-13 10:02:12 ERROR connection reset"),
+        "{body}"
+    );
+    assert!(!body.contains("[31m") && !body.contains("[0m"), "{body}");
+    // The level was detected through the colour code.
+    assert!(body.contains("1 errors"), "{body}");
+}

@@ -268,6 +268,13 @@ impl Key {
         let code = match ev.code {
             KeyCode::Char(c) => {
                 mods.remove(KeyModifiers::SHIFT);
+                // AltGr arrives as Ctrl+Alt on Windows. A symbol typed with
+                // it (`[` on a Swedish or German keyboard) is that symbol,
+                // or `[` and `]` could never be bound there.
+                let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+                if mods.contains(altgr) && !c.is_ascii_alphanumeric() {
+                    mods.remove(altgr);
+                }
                 if mods.contains(KeyModifiers::CONTROL) {
                     KeyCode::Char(c.to_ascii_lowercase())
                 } else {
@@ -321,11 +328,19 @@ impl Key {
                 }
             }
             "backtab" => KeyCode::BackTab,
-            "space" => KeyCode::Char(' '),
+            "space" | "plus" => {
+                // The character is named outright, and events carry no
+                // SHIFT for characters (see `from_event`).
+                mods.remove(KeyModifiers::SHIFT);
+                KeyCode::Char(if k.eq_ignore_ascii_case("plus") {
+                    '+'
+                } else {
+                    ' '
+                })
+            }
             "backspace" => KeyCode::Backspace,
             "delete" | "del" => KeyCode::Delete,
             "insert" => KeyCode::Insert,
-            "plus" => KeyCode::Char('+'),
             _ => {
                 if let Some(n) = k
                     .strip_prefix(['f', 'F'])
@@ -338,9 +353,20 @@ impl Key {
                     if it.next().is_some() {
                         return None;
                     }
-                    if mods.contains(KeyModifiers::SHIFT) && c.is_ascii_alphabetic() {
-                        mods.remove(KeyModifiers::SHIFT);
+                    // Bindings are compared with `from_event`, which drops
+                    // SHIFT from characters and lower-cases them under
+                    // CONTROL.  Spell the key the same way here, or the
+                    // binding could never match.
+                    let shift = mods.contains(KeyModifiers::SHIFT);
+                    mods.remove(KeyModifiers::SHIFT);
+                    if mods.contains(KeyModifiers::CONTROL) {
+                        KeyCode::Char(c.to_ascii_lowercase())
+                    } else if shift && c.is_ascii_alphabetic() {
                         KeyCode::Char(c.to_ascii_uppercase())
+                    } else if shift {
+                        // Which character Shift produces depends on the
+                        // keyboard layout: the config has to name it.
+                        return None;
                     } else {
                         KeyCode::Char(c)
                     }
@@ -474,8 +500,10 @@ impl Default for KeyMap {
 
 impl KeyMap {
     /// Apply config overrides: `action = "key"` or `action = ["k1", "k2"]`.
-    /// Overridden actions lose their default bindings.  Returns errors as
-    /// human-readable strings.
+    /// Overridden actions lose their default bindings, unless none of the
+    /// keys given could be parsed: a typo must not leave an action (quit,
+    /// say) with no key at all.  An empty list unbinds on purpose.  Returns
+    /// errors as human-readable strings.
     pub fn apply_overrides(&mut self, overrides: &BTreeMap<String, KeySpec>) -> Vec<String> {
         let mut errors = Vec::new();
         for (name, spec) in overrides {
@@ -488,11 +516,14 @@ impl KeyMap {
                 KeySpec::Many(v) => v.iter().map(String::as_str).collect(),
             };
             let mut parsed = Vec::new();
-            for k in keys {
+            for &k in &keys {
                 match Key::parse(k) {
                     Some(key) => parsed.push(key),
                     None => errors.push(format!("keys.{name}: cannot parse key {k:?}")),
                 }
+            }
+            if parsed.is_empty() && !keys.is_empty() {
+                continue;
             }
             self.bindings.retain(|(_, a)| *a != action);
             for key in parsed {
@@ -629,6 +660,56 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         );
         assert_eq!(Key::from_event(&ev), Key::ctrl('p'));
+    }
+
+    #[test]
+    fn parsed_keys_are_spelled_the_way_events_arrive() {
+        // Events lower-case a character under CONTROL and never carry
+        // SHIFT for one, so a binding written any other way cannot match.
+        assert_eq!(Key::parse("ctrl+Q"), Some(Key::ctrl('q')));
+        assert_eq!(Key::parse("ctrl+shift+p"), Some(Key::ctrl('p')));
+        assert_eq!(Key::parse("shift+space"), Some(Key::ch(' ')));
+        assert_eq!(Key::parse("ctrl+plus"), Some(Key::ctrl('+')));
+        let ev = KeyEvent::new(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(Some(Key::from_event(&ev)), Key::parse("ctrl+Q"));
+        // What Shift+1 types depends on the layout: name the character.
+        assert_eq!(Key::parse("shift+1"), None);
+        assert_eq!(Key::parse("!"), Some(Key::ch('!')));
+    }
+
+    #[test]
+    fn altgr_symbols_are_plain_characters() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let ev = KeyEvent::new(KeyCode::Char(']'), altgr);
+        assert_eq!(Key::from_event(&ev), Key::ch(']'));
+        // A letter with Ctrl+Alt is still a chord.
+        let ev = KeyEvent::new(KeyCode::Char('x'), altgr);
+        assert_eq!(Key::from_event(&ev), Key::new(KeyCode::Char('x'), altgr));
+    }
+
+    #[test]
+    fn an_override_that_does_not_parse_keeps_the_defaults() {
+        let mut km = KeyMap::default();
+        let mut o = BTreeMap::new();
+        o.insert("quit".to_string(), KeySpec::One("ctrl+shft+q".into()));
+        o.insert("help".to_string(), KeySpec::Many(Vec::new()));
+        o.insert(
+            "goto".to_string(),
+            KeySpec::Many(vec!["nope+x".into(), "ctrl+G".into()]),
+        );
+        let errs = km.apply_overrides(&o);
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        // A typo does not leave quit without a key.
+        assert_eq!(km.lookup(Key::ch('q')), Some(Action::Quit));
+        assert_eq!(km.lookup(Key::ctrl('c')), Some(Action::Quit));
+        // An empty list unbinds on purpose.
+        assert!(km.keys_for(Action::Help).is_empty());
+        // One good key is enough to replace the default.
+        assert_eq!(km.lookup(Key::ch('L')), None);
+        assert_eq!(km.lookup(Key::ctrl('g')), Some(Action::Goto));
     }
 
     #[test]

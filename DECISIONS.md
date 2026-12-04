@@ -79,6 +79,21 @@ needed. Items marked **review** deserve a look from the owner.
   `--since/--until`; the original text is what gets displayed (unless the
   timestamp display setting is changed). Year-less syslog timestamps use the
   current year.
+- **A bare number is an epoch timestamp only at the start of a line**
+  (leading brackets and spaces allowed). Further in, a 10 or 13 digit
+  number is far more often a byte count or an id: `allocated 1073741824
+  bytes` was dated 2004 and dragged the time axis back twenty years. Epoch
+  values in JSON and logfmt time fields are read by key and are not
+  affected. Dated formats are still found anywhere in the first 160 bytes.
+- **Seconds are optional in a time** (`2026-10-13 10:30`, `--since 10:30`).
+- **ANSI colour codes are looked through and not drawn.** A program that
+  colours its output writes `ESC[31mERROR ESC[0m` into a redirected log.
+  Level and timestamp detection treat a sequence as a word boundary (the
+  `m` that ends one is not a letter of `ERROR`), and the TUI strips the
+  sequences before drawing. Plain mode prints the bytes as they are, and
+  filters and search still see them.
+- **A numeric `status` field is not a level.** `"status":"error"` is, but
+  `"status":0` is an exit code or a counter, not syslog severity 0.
 - **Lower-case level words need a structural prefix.** `ERROR` is accepted
   anywhere in the first 4 KB of a line; `error` / `Error` only at the start
   of the line or right after `[ < = : " ' (`. This avoids marking prose such
@@ -94,6 +109,16 @@ needed. Items marked **review** deserve a look from the owner.
   JSON and logfmt every value is quoted, and masking them folded a
   `"level":"fatal"` line into the run of `"level":"info"` lines around it.
   Template mining (`collapse::normalize`) still masks quoted strings.
+  Indentation is kept as well, unless the line starts with a number (where
+  leading spaces are padding): the `}` lines that close three nested blocks
+  of a code sample folded into one `×3 }` row.
+- **A change of level always starts a new collapsed row.** The key lines
+  must share is the shape plus the line's own level
+  (`collapse::repeat_key`). Masking numbers makes `... 200` and `... 502`,
+  or `"level":30` and `"level":50`, the same shape, and the one error
+  disappeared into the `×9` run of ordinary lines around it. Lines without
+  a level of their own still fold on shape alone, so `exit code 0` and
+  `exit code 137` are one row.
 - **Template mining is Drain with a few tweaks.**
   - Lines are routed on the first four *non-wildcard* tokens (timestamps at
     the start of a line would otherwise be useless keys), so different

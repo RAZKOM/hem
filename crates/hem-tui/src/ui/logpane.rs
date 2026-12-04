@@ -14,7 +14,7 @@ use hem_core::view::Row;
 
 use super::line::{match_ranges, segments, Kind};
 use super::widgets::{clip_spans, group, wrap_spans};
-use crate::app::{App, ColumnLayout, Hit, PinPos, MAX_EXPAND};
+use crate::app::{App, ColumnLayout, Hit, PinPos, HSCROLL_STEP};
 use crate::keymap::Action;
 use crate::theme::Theme;
 
@@ -64,6 +64,11 @@ pub fn display_text(
     }
     if !changed {
         bytes.extend_from_slice(raw);
+    }
+    // Colour codes a program wrote into its log are not text to show.
+    if let Some(clean) = hem_core::ansi::strip(&bytes) {
+        bytes = clean;
+        changed = true;
     }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if text
@@ -338,48 +343,319 @@ pub fn column_header(app: &mut App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans).style(bg)), area);
 }
 
+/// What stays the same for every row of one frame.
+struct RowCx<'a> {
+    theme: &'a Theme,
+    ascii: bool,
+    ts_display: TsDisplay,
+    wrap: bool,
+    hscroll: usize,
+    width: usize,
+    /// Merged view of several sources: rows carry a source tag.
+    tagged: bool,
+    origin: Option<i64>,
+    year: i64,
+    layout: Option<&'a ColumnLayout>,
+    search: Option<&'a regex::bytes::Regex>,
+    highlight: Option<&'a regex::bytes::Regex>,
+    cursor: usize,
+    current_match: Option<usize>,
+}
+
+/// One view row laid out for the screen.
+struct RowLines {
+    /// The row itself (wrapped when wrapping), then its expanded members.
+    lines: Vec<Line<'static>>,
+    /// The row has more lines than the budget allowed.
+    cut: bool,
+    /// Widest line before sideways clipping (0 when wrapping).
+    natural_w: usize,
+}
+
+impl RowLines {
+    /// Add one logical line (wrapped or clipped).  Returns false once the
+    /// budget is used up.
+    fn push(&mut self, cx: &RowCx, spans: Vec<Span<'static>>, style: Style, budget: usize) -> bool {
+        let display: Vec<Line<'static>> = if cx.wrap {
+            wrap_spans(spans, cx.width)
+        } else {
+            let w: usize = spans.iter().map(|s| s.content.width()).sum();
+            self.natural_w = self.natural_w.max(w);
+            vec![Line::from(clip_spans(spans, cx.hscroll, cx.width))]
+        };
+        for dl in display {
+            if self.lines.len() >= budget {
+                self.cut = true;
+                return false;
+            }
+            self.lines.push(dl.style(style));
+        }
+        true
+    }
+}
+
+/// Lay out one view row: at most `budget` display lines.
+fn row_lines(
+    app: &mut App,
+    cx: &RowCx,
+    row_idx: usize,
+    row: Row,
+    raw: &[u8],
+    budget: usize,
+) -> RowLines {
+    let theme = cx.theme;
+    let ascii = cx.ascii;
+    let fmt = app.tab().format_for(row.source());
+    let meta = app.tab().meta_for(row, raw);
+    let is_cursor = row_idx == cx.cursor;
+    let is_pinned = app.tab().is_pinned(row);
+    let is_current_match = cx.current_match == Some(row_idx);
+    let expanded = app.tab().expanded.contains(&row_idx);
+
+    let mut prefix: Vec<Span<'static>> = Vec::new();
+    // Gutter: pin marker.
+    prefix.push(Span::styled(
+        if is_pinned {
+            if ascii {
+                "*"
+            } else {
+                "▍"
+            }
+        } else {
+            " "
+        },
+        theme.fg_style(theme.pin),
+    ));
+    if cx.tagged {
+        prefix.push(source_tag(app, row, theme));
+    }
+    // Column mode: structured rows get a fixed-width prefix so every
+    // cell lines up under the header.
+    let col_layout = cx.layout.filter(|_| fmt.has_fields());
+    if let Some(l) = col_layout {
+        if l.count_w > 0 {
+            let badge = if row.count() > 1 {
+                format!(
+                    "{}{}",
+                    if ascii { "x" } else { "×" },
+                    group(row.count() as u64)
+                )
+            } else {
+                String::new()
+            };
+            prefix.push(Span::styled(
+                format!("{badge:>w$} ", w = l.count_w),
+                theme.fg_style(theme.badge).add_modifier(Modifier::BOLD),
+            ));
+        }
+    } else if row.count() > 1 {
+        let badge = if ascii {
+            format!("x{} ", group(row.count() as u64))
+        } else {
+            format!("×{} ", group(row.count() as u64))
+        };
+        prefix.push(Span::styled(
+            badge,
+            theme.fg_style(theme.badge).add_modifier(Modifier::BOLD),
+        ));
+        let spark = app.tab_mut().sparkline(row_idx, 8);
+        if !spark.is_empty() {
+            let chars = if ascii { &SPARK_ASCII } else { &SPARK };
+            let s: String = spark.iter().map(|h| chars[(*h as usize).min(8)]).collect();
+            prefix.push(Span::styled(s, theme.fg_style(theme.sparkline)));
+            prefix.push(Span::raw(" "));
+        }
+        let arrow = if ascii {
+            if expanded {
+                "- "
+            } else {
+                "+ "
+            }
+        } else if expanded {
+            "▾ "
+        } else {
+            "▸ "
+        };
+        prefix.push(Span::styled(arrow, theme.dim_style()));
+    }
+
+    let body: Vec<Span<'static>> = if let Some(l) = col_layout {
+        column_spans(
+            theme,
+            raw,
+            fmt,
+            l,
+            ascii,
+            cx.search,
+            is_current_match,
+            cx.highlight,
+        )
+    } else {
+        let (text, meta2) = display_text(raw, &meta, fmt, cx.ts_display, cx.origin, cx.year);
+        line_spans(
+            theme,
+            &text,
+            &meta2,
+            fmt,
+            cx.search,
+            is_current_match,
+            cx.highlight,
+        )
+    };
+    let mut spans = prefix;
+    spans.extend(body);
+
+    let row_style = if is_cursor {
+        theme.selection()
+    } else if is_pinned && !theme.is_mono() {
+        Style::default().bg(theme.muted_bg)
+    } else {
+        Style::default()
+    };
+    let mut out = RowLines {
+        lines: Vec::new(),
+        cut: false,
+        natural_w: 0,
+    };
+    if !out.push(cx, spans, row_style, budget) || !expanded {
+        return out;
+    }
+
+    // Expanded members.
+    let members = app.tab_mut().members(row_idx);
+    for m in members.iter().skip(1) {
+        let mraw = app.tab().line_bytes(*m);
+        let mmeta = app.tab().meta_for(*m, &mraw);
+        let (text, meta2) = display_text(&mraw, &mmeta, fmt, cx.ts_display, cx.origin, cx.year);
+        let mut spans: Vec<Span<'static>> = vec![Span::styled(
+            if ascii { " | " } else { " │ " },
+            theme.dim_style(),
+        )];
+        spans.extend(line_spans(
+            theme,
+            &text,
+            &meta2,
+            fmt,
+            cx.search,
+            false,
+            cx.highlight,
+        ));
+        if !out.push(cx, spans, Style::default(), budget) {
+            return out;
+        }
+    }
+    // `members` lists a bounded number of lines; say so when the run is
+    // longer than what was listed.
+    let unlisted = (row.count() as usize).saturating_sub(members.len());
+    if unlisted > 0 {
+        let hint = Span::styled(
+            format!(
+                "   {} {} more (open detail for all)",
+                if ascii { "..." } else { "…" },
+                group(unlisted as u64)
+            ),
+            theme.dim_style(),
+        );
+        if out.lines.len() >= budget {
+            out.cut = true;
+        } else {
+            out.lines.push(Line::from(hint));
+        }
+    }
+    out
+}
+
+/// The rows of one frame, laid out from a given top row.
+struct Drawn {
+    lines: Vec<Line<'static>>,
+    hits: Vec<(Rect, Hit)>,
+    /// (row index, y, height) of every row drawn.
+    visible: Vec<(usize, u16, u16)>,
+    /// The cursor row is on screen with all of its lines.
+    cursor_shown: bool,
+    natural_w: usize,
+}
+
+fn draw_rows(app: &mut App, cx: &RowCx, top: usize, n: usize, area: Rect) -> Drawn {
+    let height = area.height as usize;
+    let rows = app.tab().view.rows(top, (top + height).min(n));
+    let chunk = app.tab().view.chunk(top, (top + height).min(n));
+    let mut d = Drawn {
+        lines: Vec::with_capacity(height),
+        hits: Vec::new(),
+        visible: Vec::new(),
+        cursor_shown: false,
+        natural_w: 0,
+    };
+    let mut y = 0usize;
+    for (k, row) in rows.iter().enumerate() {
+        if y >= height {
+            break;
+        }
+        let row_idx = top + k;
+        let rl = row_lines(app, cx, row_idx, *row, chunk.line(k), height - y);
+        if row_idx == cx.cursor {
+            d.cursor_shown = !rl.cut;
+        }
+        d.natural_w = d.natural_w.max(rl.natural_w);
+        let h = rl.lines.len();
+        for (i, line) in rl.lines.into_iter().enumerate() {
+            d.hits.push((
+                Rect {
+                    x: area.x,
+                    y: area.y + (y + i) as u16,
+                    width: area.width,
+                    height: 1,
+                },
+                Hit::Row(row_idx),
+            ));
+            d.lines.push(line);
+        }
+        d.visible.push((row_idx, y as u16, h as u16));
+        y += h;
+    }
+    d
+}
+
+/// The top row that puts the cursor row on the last lines of the pane:
+/// walk up from the cursor while whole rows still fit.  Wrapped lines and
+/// expanded runs take several display lines each, so this cannot be
+/// worked out from row counts alone.
+fn top_for_cursor(app: &mut App, cx: &RowCx, top: usize, height: usize) -> usize {
+    let cursor = cx.cursor;
+    // Every row takes at least one line, so nothing further up can fit.
+    let lo = top.max((cursor + 1).saturating_sub(height));
+    let rows = app.tab().view.rows(lo, cursor + 1);
+    let chunk = app.tab().view.chunk(lo, cursor + 1);
+    if rows.len() != cursor + 1 - lo {
+        return top;
+    }
+    let mut used = 0usize;
+    let mut new_top = cursor;
+    for k in (0..rows.len()).rev() {
+        let rl = row_lines(app, cx, lo + k, rows[k], chunk.line(k), height);
+        let is_cursor = lo + k == cursor;
+        if !is_cursor && (rl.cut || used + rl.lines.len() > height) {
+            break;
+        }
+        used += rl.lines.len();
+        new_top = lo + k;
+        if rl.cut {
+            break;
+        }
+    }
+    new_top
+}
+
 /// Draw the log pane.
 pub fn render(app: &mut App, frame: &mut Frame, area: Rect) {
     let theme = app.theme.clone();
-    let ascii = app.ascii;
-    let ts_display = app.ts_display;
     let height = area.height as usize;
     let width = area.width as usize;
     if height == 0 || width == 0 {
         return;
     }
-    let active = app.active;
-    let (top, cursor, hscroll, wrap, columns, merged, origin, year) = {
-        let t = app.tab();
-        (
-            t.top,
-            t.cursor,
-            t.hscroll,
-            t.wrap,
-            t.columns,
-            t.base.is_merged(),
-            t.view.stats().ts_min,
-            t.view.default_year(),
-        )
-    };
     let n = app.tab().len();
-    let search_re = app.tab().search.as_ref().map(|s| s.matcher().regex.clone());
-    let highlight_re = app.tab().highlight.as_ref().map(|m| m.regex.clone());
-    let current_match_row = app
-        .tab()
-        .search
-        .as_ref()
-        .and_then(|s| {
-            app.tab()
-                .current_match
-                .and_then(|i| s.matches().get(i).copied())
-        })
-        .map(|r| r as usize);
-
-    let mut visible: Vec<(usize, u16, u16)> = Vec::new();
-    let mut lines: Vec<Line> = Vec::with_capacity(height);
-    let mut hits: Vec<(Rect, Hit)> = Vec::new();
-
     if n == 0 {
         let t = app.tab();
         let msg = if !t.base.is_complete() || !t.view.is_complete() {
@@ -406,216 +682,59 @@ pub fn render(app: &mut App, frame: &mut Frame, area: Rect) {
         return;
     }
 
-    let top = top.min(n - 1);
-    let rows = app.tab().view.rows(top, (top + height).min(n));
-    let layout: Option<ColumnLayout> = if columns {
+    let search_re = app.tab().search.as_ref().map(|s| s.matcher().regex.clone());
+    let highlight_re = app.tab().highlight.as_ref().map(|m| m.regex.clone());
+    let layout: Option<ColumnLayout> = if app.tab().columns {
         app.tab().col_layout.clone().filter(|l| !l.keys.is_empty())
     } else {
         None
     };
-    let chunk = app.tab().view.chunk(top, (top + height).min(n));
+    let cx = {
+        let t = app.tab();
+        RowCx {
+            theme: &theme,
+            ascii: app.ascii,
+            ts_display: app.ts_display,
+            wrap: t.wrap,
+            hscroll: t.hscroll,
+            width,
+            tagged: t.base.is_merged() && t.base.sources().len() > 1,
+            origin: t.view.stats().ts_min,
+            year: t.view.default_year(),
+            layout: layout.as_ref(),
+            search: search_re.as_ref(),
+            highlight: highlight_re.as_ref(),
+            cursor: t.cursor,
+            current_match: t
+                .search
+                .as_ref()
+                .and_then(|s| t.current_match.and_then(|i| s.matches().get(i).copied()))
+                .map(|r| r as usize),
+        }
+    };
 
-    let mut y = 0usize;
-    let src_count = app.tab().base.sources().len();
-    for (k, row) in rows.iter().enumerate() {
-        if y >= height {
-            break;
+    let mut top = app.tab().top.min(n - 1);
+    let mut drawn = draw_rows(app, &cx, top, n, area);
+    // The scrolling code counts one line per row.  When rows take more
+    // (wrapping, an expanded run) or the pane just got shorter, the cursor
+    // row can end up below the pane: scroll just far enough to show it.
+    if !drawn.cursor_shown && cx.cursor > top && cx.cursor < n {
+        let fitted = top_for_cursor(app, &cx, top, height);
+        if fitted != top {
+            top = fitted;
+            drawn = draw_rows(app, &cx, top, n, area);
         }
-        let row_idx = top + k;
-        let raw: Vec<u8> = chunk.line(k).to_vec();
-        let fmt = app.tab().format_for(row.source());
-        let meta = app.tab().meta_for(*row, &raw);
-        let is_cursor = row_idx == cursor;
-        let is_pinned = app.tab().is_pinned(*row);
-        let is_current_match = current_match_row == Some(row_idx);
-        let expanded = app.tab().expanded.contains(&row_idx);
-
-        let mut prefix: Vec<Span> = Vec::new();
-        // Gutter: pin marker.
-        prefix.push(Span::styled(
-            if is_pinned {
-                if ascii {
-                    "*"
-                } else {
-                    "▍"
-                }
-            } else {
-                " "
-            },
-            theme.fg_style(theme.pin),
-        ));
-        if merged && src_count > 1 {
-            prefix.push(source_tag(app, *row, &theme));
-        }
-        // Column mode: structured rows get a fixed-width prefix so every
-        // cell lines up under the header.
-        let col_layout = layout.as_ref().filter(|_| fmt.has_fields());
-        if let Some(l) = col_layout {
-            if l.count_w > 0 {
-                let badge = if row.count() > 1 {
-                    format!(
-                        "{}{}",
-                        if ascii { "x" } else { "×" },
-                        group(row.count() as u64)
-                    )
-                } else {
-                    String::new()
-                };
-                prefix.push(Span::styled(
-                    format!("{badge:>w$} ", w = l.count_w),
-                    theme.fg_style(theme.badge).add_modifier(Modifier::BOLD),
-                ));
-            }
-        } else if row.count() > 1 {
-            let badge = if ascii {
-                format!("x{} ", group(row.count() as u64))
-            } else {
-                format!("×{} ", group(row.count() as u64))
-            };
-            prefix.push(Span::styled(
-                badge,
-                theme.fg_style(theme.badge).add_modifier(Modifier::BOLD),
-            ));
-            let spark = app.tab_mut().sparkline(row_idx, 8);
-            if !spark.is_empty() {
-                let chars = if ascii { &SPARK_ASCII } else { &SPARK };
-                let s: String = spark.iter().map(|h| chars[(*h as usize).min(8)]).collect();
-                prefix.push(Span::styled(s, theme.fg_style(theme.sparkline)));
-                prefix.push(Span::raw(" "));
-            }
-            let arrow = if ascii {
-                if expanded {
-                    "- "
-                } else {
-                    "+ "
-                }
-            } else if expanded {
-                "▾ "
-            } else {
-                "▸ "
-            };
-            prefix.push(Span::styled(arrow, theme.dim_style()));
-        }
-
-        let body: Vec<Span<'static>> = if let Some(l) = col_layout {
-            column_spans(
-                &theme,
-                &raw,
-                fmt,
-                l,
-                ascii,
-                search_re.as_ref(),
-                is_current_match,
-                highlight_re.as_ref(),
-            )
-        } else {
-            let (text, meta2) = display_text(&raw, &meta, fmt, ts_display, origin, year);
-            line_spans(
-                &theme,
-                &text,
-                &meta2,
-                fmt,
-                search_re.as_ref(),
-                is_current_match,
-                highlight_re.as_ref(),
-            )
-        };
-        let mut spans = prefix;
-        spans.extend(body);
-
-        let row_style = if is_cursor {
-            theme.selection()
-        } else if is_pinned && !theme.is_mono() {
-            Style::default().bg(theme.muted_bg)
-        } else {
-            Style::default()
-        };
-        let display_lines: Vec<Line> = if wrap {
-            wrap_spans(spans, width)
-        } else {
-            vec![Line::from(clip_spans(spans, hscroll, width))]
-        };
-        let start_y = y;
-        for dl in display_lines {
-            if y >= height {
-                break;
-            }
-            lines.push(dl.style(row_style));
-            hits.push((
-                Rect {
-                    x: area.x,
-                    y: area.y + y as u16,
-                    width: area.width,
-                    height: 1,
-                },
-                Hit::Row(row_idx),
-            ));
-            y += 1;
-        }
-        // Expanded members.
-        if expanded && y < height {
-            let members = app.tab_mut().members(row_idx);
-            for m in members.iter().skip(1).take(MAX_EXPAND) {
-                if y >= height {
-                    break;
-                }
-                let mraw = app.tab().line_bytes(*m);
-                let mmeta = app.tab().meta_for(*m, &mraw);
-                let (text, meta2) = display_text(&mraw, &mmeta, fmt, ts_display, origin, year);
-                let mut spans: Vec<Span<'static>> = vec![Span::styled(
-                    if ascii { " | " } else { " │ " },
-                    theme.dim_style(),
-                )];
-                spans.extend(line_spans(
-                    &theme,
-                    &text,
-                    &meta2,
-                    fmt,
-                    search_re.as_ref(),
-                    false,
-                    highlight_re.as_ref(),
-                ));
-                let dls = if wrap {
-                    wrap_spans(spans, width)
-                } else {
-                    vec![Line::from(clip_spans(spans, hscroll, width))]
-                };
-                for dl in dls {
-                    if y >= height {
-                        break;
-                    }
-                    lines.push(dl);
-                    hits.push((
-                        Rect {
-                            x: area.x,
-                            y: area.y + y as u16,
-                            width: area.width,
-                            height: 1,
-                        },
-                        Hit::Row(row_idx),
-                    ));
-                    y += 1;
-                }
-            }
-            if members.len() > MAX_EXPAND && y < height {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "   … {} more (open detail for all)",
-                        row.count() as usize - MAX_EXPAND
-                    ),
-                    theme.dim_style(),
-                )));
-                y += 1;
-            }
-        }
-        visible.push((row_idx, start_y as u16, (y - start_y) as u16));
     }
 
-    frame.render_widget(Paragraph::new(lines), area);
-    app.hits.extend(hits);
-    let t = &mut app.tabs[active];
-    t.last_visible = visible;
+    frame.render_widget(Paragraph::new(drawn.lines), area);
+    app.hits.extend(drawn.hits);
+    let t = app.tab_mut();
+    t.top = top;
+    t.last_visible = drawn.visible;
     t.last_height = height;
+    // Scrolling right stops once the longest line on screen ends inside
+    // the pane (in whole scroll steps).
+    t.hscroll_max = drawn.natural_w.saturating_sub(width).div_ceil(HSCROLL_STEP) * HSCROLL_STEP;
 }
 
 /// Split `text` into spans with search / highlight matches overlaid on

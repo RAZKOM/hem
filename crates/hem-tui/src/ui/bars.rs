@@ -263,10 +263,22 @@ pub fn prompt(app: &mut App, frame: &mut Frame, area: Rect) {
     let text = &input.text;
     let hint_w = if text.is_empty() { hint.width() + 2 } else { 0 };
     let field_w = avail.saturating_sub(hint_w).max(10);
-    // Keep the cursor visible by scrolling the field.
+    // Keep the cursor visible by scrolling the field.  The scroll is in
+    // columns but the text is cut between characters, and a wide character
+    // takes two columns: drop whole characters until enough columns are
+    // gone, and measure the cursor from what is left.
     let cursor_col: usize = text.chars().take(input.cursor).collect::<String>().width();
-    let skip = cursor_col.saturating_sub(field_w.saturating_sub(1));
-    let shown: String = text.chars().skip(skip).collect();
+    let overflow = cursor_col.saturating_sub(field_w.saturating_sub(1));
+    let mut skip_cols = 0usize;
+    let mut skip_chars = 0usize;
+    for c in text.chars() {
+        if skip_cols >= overflow {
+            break;
+        }
+        skip_cols += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        skip_chars += 1;
+    }
+    let shown: String = text.chars().skip(skip_chars).collect();
     let shown = fit(&shown, field_w, app.ascii);
     let mut spans = vec![
         Span::styled(label, theme.accent_style().add_modifier(Modifier::BOLD)),
@@ -281,7 +293,7 @@ pub fn prompt(app: &mut App, frame: &mut Frame, area: Rect) {
         Style::default().bg(theme.muted_bg)
     };
     frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
-    let cx = area.x + (label_w + cursor_col - skip) as u16;
+    let cx = area.x + (label_w + cursor_col - skip_cols) as u16;
     if cx < area.x + area.width {
         frame.set_cursor_position((cx, area.y));
     }
@@ -365,6 +377,7 @@ pub fn status(app: &mut App, frame: &mut Frame, area: Rect) {
     }
 
     // Right side: newest notice, else hints.
+    let mut help_hint_w = 0usize;
     let right: Vec<Span> = if let Some(nt) = app.notices.back() {
         vec![Span::styled(
             fit(&nt.text, (area.width as usize).saturating_sub(4), app.ascii),
@@ -377,6 +390,7 @@ pub fn status(app: &mut App, frame: &mut Frame, area: Rect) {
     } else {
         let help = app.keymap.keys_label(Action::Help, app.ascii);
         let pal = app.keymap.keys_label(Action::Palette, app.ascii);
+        help_hint_w = format!("{help} help").width();
         vec![Span::styled(
             format!("{help} help · {pal} commands"),
             theme.dim_style(),
@@ -406,23 +420,26 @@ pub fn status(app: &mut App, frame: &mut Frame, area: Rect) {
         Paragraph::new(Line::from(spans)).style(theme.status()),
         area,
     );
-    // Right-side hints are clickable.
+    // Right-side hints are clickable: "<keys> help", a 3-column
+    // separator, then "<keys> commands".  The widths follow the key
+    // labels, which depend on the keymap.
     let hx = area.x + (area.width as usize).saturating_sub(right_w + 1) as u16;
     if show_right && app.notices.is_empty() && right_w + 1 < area.width as usize {
+        let palette_at = help_hint_w + 3;
         app.hits.push((
             Rect {
                 x: hx,
                 y: area.y,
-                width: 8,
+                width: help_hint_w as u16,
                 height: 1,
             },
             Hit::Action(Action::Help),
         ));
         app.hits.push((
             Rect {
-                x: hx + 9,
+                x: hx + palette_at as u16,
                 y: area.y,
-                width: right_w.saturating_sub(9) as u16,
+                width: right_w.saturating_sub(palette_at) as u16,
                 height: 1,
             },
             Hit::Action(Action::Palette),

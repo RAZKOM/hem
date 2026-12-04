@@ -85,17 +85,29 @@ fn month_abbr(b: &[u8]) -> Option<u32> {
     })
 }
 
-/// Parse `HH:MM:SS[.fff...]` at `at`.  Returns (ms_of_day, end).
+/// Parse `HH:MM[:SS[.fff...]]` at `at`.  Returns (ms_of_day, end).
+///
+/// Seconds are optional: some programs log to the minute, and people type
+/// `--since 10:30`.
 fn parse_time(buf: &[u8], at: usize) -> Option<(i64, usize)> {
     let h = num(buf, at, 2)?;
     if buf.get(at + 2) != Some(&b':') {
         return None;
     }
     let mi = num(buf, at + 3, 2)?;
-    if buf.get(at + 5) != Some(&b':') {
-        return None;
-    }
-    let s = num(buf, at + 6, 2)?;
+    let s = if buf.get(at + 5) == Some(&b':') {
+        num(buf, at + 6, 2)
+    } else {
+        None
+    };
+    let Some(s) = s else {
+        // `10:301` is not a time, and neither is `10:30:x`.
+        let glued = matches!(buf.get(at + 5), Some(b) if b.is_ascii_digit() || *b == b':');
+        if glued || !valid_time(h, mi, 0) {
+            return None;
+        }
+        return Some(((h as i64 * 3600 + mi as i64 * 60) * 1000, at + 5));
+    };
     if !valid_time(h, mi, s) {
         return None;
     }
@@ -125,7 +137,8 @@ fn parse_time(buf: &[u8], at: usize) -> Option<(i64, usize)> {
 /// Returns (offset_ms, end).
 fn parse_zone(buf: &[u8], at: usize) -> (i64, usize) {
     let mut i = at;
-    if buf.get(i) == Some(&b' ') && matches!(buf.get(i + 1), Some(b'+') | Some(b'-')) {
+    let spaced = buf.get(i) == Some(&b' ') && matches!(buf.get(i + 1), Some(b'+') | Some(b'-'));
+    if spaced {
         i += 1;
     }
     match buf.get(i) {
@@ -138,11 +151,14 @@ fn parse_zone(buf: &[u8], at: usize) -> (i64, usize) {
             if buf.get(j) == Some(&b':') {
                 j += 1;
             }
-            let m = num(buf, j, 2).unwrap_or(0);
-            if num(buf, j, 2).is_some() {
+            let minutes = num(buf, j, 2);
+            let m = minutes.unwrap_or(0);
+            if minutes.is_some() {
                 j += 2;
             }
-            if h > 14 || m > 59 {
+            // After a space only a full offset counts: in
+            // `10:02:11 -10 degrees` the `-10` is the message.
+            if h > 14 || m > 59 || (spaced && minutes.is_none()) {
                 return (0, at);
             }
             let off = (h as i64 * 3600 + m as i64 * 60) * 1000;
@@ -243,16 +259,30 @@ fn parse_syslog(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
     }
     i += 1;
     let mut y = default_year;
+    let mut year_given = false;
     if let Some(yy) = num(buf, i, 4) {
         if buf.get(i + 4) == Some(&b' ') {
             y = yy as i64;
             i += 5;
+            year_given = true;
+        }
+    }
+    let (tod, mut end) = parse_time(buf, i)?;
+    // ctime and the Apache error log put the year last:
+    // `[Tue Oct 13 10:02:11.123456 2025]`. Only when it closes the
+    // timestamp, so a message that starts with a number is left alone.
+    if !year_given && buf.get(end) == Some(&b' ') {
+        if let Some(yy) = num(buf, end + 1, 4) {
+            let closes = matches!(buf.get(end + 5), None | Some(b']'));
+            if closes && valid_date(yy as i64, mo, d) {
+                y = yy as i64;
+                end += 5;
+            }
         }
     }
     if !valid_date(y, mo, d) {
         return None;
     }
-    let (tod, end) = parse_time(buf, i)?;
     let (off, end) = parse_zone(buf, end);
     Some(Ts {
         ms: days_from_civil(y, mo, d) * 86_400_000 + tod + off,
@@ -307,11 +337,18 @@ fn parse_epoch(buf: &[u8], at: usize) -> Option<Ts> {
 
 /// Try every textual format at position `at`.
 pub fn parse_at(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
+    parse_dated(buf, at, default_year).or_else(|| {
+        buf.get(at)
+            .filter(|b| b.is_ascii_digit())
+            .and_then(|_| parse_epoch(buf, at))
+    })
+}
+
+/// The formats that spell out a date, which are safe to look for anywhere.
+fn parse_dated(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
     let b = *buf.get(at)?;
     if b.is_ascii_digit() {
-        parse_iso(buf, at)
-            .or_else(|| parse_clf(buf, at))
-            .or_else(|| parse_epoch(buf, at))
+        parse_iso(buf, at).or_else(|| parse_clf(buf, at))
     } else if b.is_ascii_alphabetic() {
         parse_syslog(buf, at, default_year)
     } else {
@@ -323,17 +360,36 @@ pub fn parse_at(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
 const SCAN_LIMIT: usize = 160;
 
 /// Scan the beginning of a line for a timestamp in any supported format.
+///
+/// A bare number only counts as an epoch timestamp when it is the first
+/// thing on the line: further in, a ten-digit number is a byte count or an
+/// id far more often than a time (`allocated 1073741824 bytes` is not a
+/// line from 2004).
 pub fn find(line: &[u8], default_year: i64) -> Option<Ts> {
     let limit = line.len().min(SCAN_LIMIT);
     let mut i = 0;
+    // Still in front of the line's first word.
+    let mut leading = true;
     while i < limit {
         let b = line[i];
-        let word_start = i == 0 || !(line[i - 1].is_ascii_alphanumeric());
+        if let Some(len) = crate::ansi::csi_len(line, i) {
+            i += len;
+            continue;
+        }
+        let word_start = i == 0
+            || !(line[i - 1].is_ascii_alphanumeric())
+            || crate::ansi::follows_escape(line, i);
         if word_start && (b.is_ascii_digit() || b.is_ascii_uppercase()) {
-            if let Some(ts) = parse_at(line, i, default_year) {
-                return Some(ts);
+            let found = if leading {
+                parse_at(line, i, default_year)
+            } else {
+                parse_dated(line, i, default_year)
+            };
+            if found.is_some() {
+                return found;
             }
         }
+        leading &= !b.is_ascii_alphanumeric();
         i += 1;
     }
     None
@@ -527,6 +583,66 @@ mod tests {
         assert_eq!(ms("1791885731204567 x"), Some(1_791_885_731_204));
         assert_eq!(ms("1791885731204567890 x"), Some(1_791_885_731_204));
         assert_eq!(ms("12345 x"), None);
+        // Leading punctuation is fine, a word in front is not.
+        assert_eq!(ms("[1791885731] x"), Some(1_791_885_731_000));
+        assert_eq!(ms("allocated 1073741824 bytes"), None);
+        assert_eq!(ms("order 1791885731204 shipped"), None);
+        // A dated timestamp is still found after other text.
+        assert_eq!(
+            ms("host-7 2026-10-13T10:02:11Z up"),
+            Some(civil_to_ms(2026, 10, 13, 10, 2, 11, 0))
+        );
+    }
+
+    #[test]
+    fn minutes_without_seconds() {
+        let base = civil_to_ms(2026, 10, 13, 10, 30, 0, 0);
+        assert_eq!(ms("2026-10-13 10:30 backup started"), Some(base));
+        assert_eq!(ms("2026-10-13T10:30Z x"), Some(base));
+        assert_eq!(ms("Oct 13 10:30 host cron: x"), Some(base));
+        let t = find(b"2026-10-13 10:30 x", 2026).unwrap();
+        assert_eq!((t.start, t.end), (0, 16));
+        // Not a time: the date alone is used.
+        let day = civil_to_ms(2026, 10, 13, 0, 0, 0, 0);
+        assert_eq!(ms("2026-10-13 10:301 x"), Some(day));
+        assert_eq!(ms("2026-10-13 10:30:x"), Some(day));
+        assert_eq!(ms("2026-10-13 25:30 x"), Some(day));
+    }
+
+    #[test]
+    fn year_after_the_time() {
+        let base = civil_to_ms(2025, 10, 13, 10, 2, 11, 123);
+        assert_eq!(
+            ms("[Tue Oct 13 10:02:11.123456 2025] [core:error] x"),
+            Some(base)
+        );
+        assert_eq!(
+            ms("Tue Oct 13 10:02:11 2025"),
+            Some(civil_to_ms(2025, 10, 13, 10, 2, 11, 0))
+        );
+        // A number that starts the message is not a year.
+        assert_eq!(
+            ms("Oct 13 10:02:11 2025 requests served"),
+            Some(civil_to_ms(2026, 10, 13, 10, 2, 11, 0))
+        );
+    }
+
+    #[test]
+    fn a_signed_number_after_the_time_is_not_a_zone() {
+        let base = civil_to_ms(2026, 10, 13, 10, 2, 11, 0);
+        assert_eq!(ms("2026-10-13 10:02:11 -10 degrees outside"), Some(base));
+        assert_eq!(ms("2026-10-13 10:02:11 +10 points"), Some(base));
+        // Real offsets, spaced or attached, still apply.
+        assert_eq!(ms("2026-10-13 12:02:11 +0200 x"), Some(base));
+        assert_eq!(ms("2026-10-13 12:02:11 +02:00 x"), Some(base));
+        assert_eq!(ms("2026-10-13T12:02:11+02 x"), Some(base));
+    }
+
+    #[test]
+    fn colour_codes_around_the_timestamp() {
+        let base = civil_to_ms(2026, 10, 13, 10, 2, 11, 0);
+        assert_eq!(ms("\x1b[2m2026-10-13 10:02:11\x1b[0m INFO x"), Some(base));
+        assert_eq!(ms("\x1b[90m1791885731\x1b[0m x"), Some(1_791_885_731_000));
     }
 
     #[test]
@@ -545,9 +661,14 @@ mod tests {
     #[test]
     fn user_input() {
         assert!(parse_user("5m").is_some());
-        assert!(
-            parse_user("2026-10-13 10:00").is_none() || parse_user("2026-10-13 10:00:00").is_some()
-        );
+        let ten = civil_to_ms(2026, 10, 13, 10, 0, 0, 0);
+        assert_eq!(parse_user("2026-10-13 10:00:00"), Some(ten));
+        assert_eq!(parse_user("2026-10-13 10:00"), Some(ten));
+        // A time alone means today at that time.
+        let today = parse_user("today").unwrap();
+        assert_eq!(parse_user("10:30"), Some(today + 37_800_000));
+        assert_eq!(parse_user("10:30:15"), Some(today + 37_815_000));
+        assert_eq!(parse_user("10:3"), None);
         assert_eq!(
             parse_user("2026-10-13T10:00:00Z"),
             Some(civil_to_ms(2026, 10, 13, 10, 0, 0, 0))

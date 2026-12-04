@@ -76,8 +76,10 @@ impl Level {
             buf[i] = c.to_ascii_lowercase();
         }
         Some(match &buf[..b.len()] {
-            b"trace" | b"trc" | b"verbose" | b"v" | b"t" | b"10" | b"7" => Level::Trace,
-            b"debug" | b"dbg" | b"d" | b"20" | b"fine" | b"finer" | b"finest" => Level::Debug,
+            b"trace" | b"trc" | b"verbose" | b"v" | b"t" | b"10" => Level::Trace,
+            b"debug" | b"dbg" | b"d" | b"20" | b"7" | b"fine" | b"finer" | b"finest" => {
+                Level::Debug
+            }
             b"info" | b"inf" | b"information" | b"notice" | b"i" | b"30" | b"6" | b"5" => {
                 Level::Info
             }
@@ -145,11 +147,17 @@ fn is_word(b: u8) -> bool {
 /// mixed-case keywords (`error`, `Error`) are only accepted at the start of
 /// the line or directly after a structural prefix (`[`, `<`, `=`, `:`,
 /// `"`, `'`) so that prose such as "connection error" does not mark a line.
+///
+/// Colour codes around the keyword are looked through: in
+/// `ESC[31mERROR ESC[0m` the `m` before `ERROR` ends an escape sequence, it
+/// is not a letter of the word.
 pub fn detect(line: &[u8]) -> Option<(Level, usize, usize)> {
     let hay = &line[..line.len().min(SCAN_LIMIT)];
     for m in matcher().find_iter(hay) {
         let (s, e) = (m.start(), m.end());
-        if s > 0 && is_word(hay[s - 1]) {
+        // Where the text in front of the keyword ends.
+        let before = crate::ansi::before_escapes(hay, s);
+        if before > 0 && is_word(hay[before - 1]) {
             continue;
         }
         if e < hay.len() && is_word(hay[e]) {
@@ -158,8 +166,8 @@ pub fn detect(line: &[u8]) -> Option<(Level, usize, usize)> {
         let word = &hay[s..e];
         let upper = word.iter().all(|b| b.is_ascii_uppercase());
         if !upper {
-            let prev = if s == 0 { b' ' } else { hay[s - 1] };
-            let ok = s == 0 || matches!(prev, b'[' | b'<' | b'=' | b':' | b'"' | b'\'' | b'(');
+            let prev = if before == 0 { b' ' } else { hay[before - 1] };
+            let ok = before == 0 || matches!(prev, b'[' | b'<' | b'=' | b':' | b'"' | b'\'' | b'(');
             if !ok {
                 continue;
             }
@@ -180,6 +188,9 @@ mod tests {
         assert_eq!(Level::parse("WARNING"), Some(Level::Warn));
         assert_eq!(Level::parse("critical"), Some(Level::Fatal));
         assert_eq!(Level::parse("30"), Some(Level::Info));
+        // syslog severities: 7 is debug, 3 is err.
+        assert_eq!(Level::parse("7"), Some(Level::Debug));
+        assert_eq!(Level::parse("3"), Some(Level::Error));
         assert_eq!(Level::parse("bogus"), None);
     }
 
@@ -203,6 +214,20 @@ mod tests {
         );
         assert_eq!(detect(b"a connection error happened"), None);
         assert_eq!(detect(b"Error: boom").map(|x| x.0), Some(Level::Error));
+    }
+
+    #[test]
+    fn sees_through_colour_codes() {
+        let l = b"\x1b[2m10:02:11\x1b[0m \x1b[1;31mERROR\x1b[0m boom";
+        assert_eq!(detect(l), Some((Level::Error, 24, 29)));
+        // The lower-case rule looks at the text in front of the colour code.
+        assert_eq!(
+            detect(b"[\x1b[33mwarn\x1b[0m] slow").map(|x| x.0),
+            Some(Level::Warn)
+        );
+        assert_eq!(detect(b"a connection \x1b[31merror\x1b[0m"), None);
+        // A real letter in front still makes it part of a longer word.
+        assert_eq!(detect(b"alarmERROR"), None);
     }
 
     #[test]

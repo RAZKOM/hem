@@ -194,7 +194,8 @@ impl Paged {
             let page_start = page_no * PAGE;
             let page_end = (page_start + PAGE).min(self.len);
             let page = self.page(page_no, page_start, page_end);
-            let off = (pos - page_start) as usize;
+            // A file truncated under us gives a short (or empty) page.
+            let off = ((pos - page_start) as usize).min(page.len());
             let want = (end.min(page_end) - pos) as usize;
             let have = page.len().saturating_sub(off).min(want);
             out.extend_from_slice(&page[off..off + have]);
@@ -337,6 +338,9 @@ mod tests {
         assert!(got[5..].iter().all(|b| *b == 0));
         let big = p.read(0, data.len() as u64);
         assert_eq!(big.len(), data.len());
+        // A read that starts inside a page that is gone entirely.
+        let gone = p.read(PAGE + 5, PAGE + 20);
+        assert_eq!(gone, vec![0u8; 15]);
     }
 
     #[test]

@@ -689,7 +689,11 @@ fn map_file(file: &File, len: u64) -> std::io::Result<Data> {
 
 fn start_watcher(path: &Path, tx: Sender<()>) -> Option<notify::RecommendedWatcher> {
     use notify::Watcher;
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    // "app.log" has the parent "", which means the current directory.
+    let dir = match path.parent()? {
+        p if p.as_os_str().is_empty() => Path::new("."),
+        p => p,
+    };
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if res.is_ok() {
             let _ = tx.send(());

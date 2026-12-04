@@ -111,7 +111,8 @@ range, and every field predicate must hold.
 
 - **Patterns** are regexes with smart case (all-lowercase → case-insensitive).
   `--literal` / the "literal" toggle in the filter editor treats them as
-  plain text. In the filter editor, separate several patterns with `&&`.
+  plain text. Separate several patterns with `&&`, at the prompts and in the
+  filter editor.
 - **Levels**: `trace`, `debug`, `info`, `warn`, `error`, `fatal` (aliases
   `warning`, `critical`, `panic`, `err`, numeric pino / syslog levels). A
   line without a level inherits the previous line's, so stack traces stay
@@ -140,9 +141,10 @@ range, and every field predicate must hold.
 
 Detected per source from a sample (override with `--format`): JSON lines,
 logfmt, nginx/Apache combined, syslog (RFC 3164/5424), plain. Timestamps are
-found in ISO 8601 / RFC 3339, `YYYY-MM-DD HH:MM:SS[,fff]`, `YYYY/MM/DD`,
+found in ISO 8601 / RFC 3339, `YYYY-MM-DD HH:MM[:SS[,fff]]`, `YYYY/MM/DD`,
 syslog, Apache/nginx bracket form and epoch seconds/millis/micros/nanos
-(including JSON `time`/`ts`/`timestamp`/`@timestamp` fields).
+(at the start of a line, or in JSON `time`/`ts`/`timestamp`/`@timestamp`
+fields). ANSI colour codes in a log are looked through and not drawn.
 
 ## Sessions
 
@@ -197,7 +199,8 @@ config), `2` usage error.
 
 `%APPDATA%\hem\config.toml` on Windows, `~/.config/hem/config.toml`
 elsewhere (`--config` overrides). Every key is optional; unknown keys are
-reported with their line number instead of being ignored.
+reported with their line number instead of being ignored. A misspelt
+action, key or colour in `[keys]` or `[colors]` is an error too.
 
 ```toml
 theme = "dark"            # or "light"
@@ -210,10 +213,11 @@ timestamp = "gray"
 #        current_match highlight pin status_bg status_fg modal_bg modal_border
 #        sparkline minimap_bg
 
-[keys]                    # action = "key" or ["key", "key"]; replaces the default binding
+[keys]                    # action = "key" or ["key", "key"]; replaces the default binding ([] unbinds)
 next_error = ["e", "ctrl+n"]
 quit = "ctrl+q"
 # key syntax: a, G, ctrl+p, alt+x, shift+tab, pgup, pgdn, home, end, enter, esc, space, f1..f12
+#   ctrl+q and ctrl+Q are the same key; for a shifted symbol write the character itself (!, not shift+1)
 # actions: scroll_up scroll_down scroll_left scroll_right page_up page_down half_page_up
 #   half_page_down top bottom toggle_follow search next_match prev_match clear_search filter
 #   exclude field_filter filter_editor clear_filters cycle_level next_error prev_error
@@ -244,7 +248,8 @@ since = "1h"
 [formats.myapp]           # hem --format myapp
 base = "plain"            # plain | json | logfmt | syslog | nginx
 level_regex = '\[(\w+)\]'          # first capture group is the level
-timestamp_regex = '^(\d{8}T\d{6})' # first capture group is parsed as a timestamp
+timestamp_regex = '^\S+ \S+ (\d{4}-\d{2}-\d{2})' # first capture group is where the timestamp
+                                   # starts; it must be in a format hem knows (see Formats)
 ```
 
 Environment: `NO_COLOR` disables colour; `HEM_COLORS=16|256|truecolor|mono`
@@ -296,7 +301,7 @@ cargo test --workspace                 # unit, integration and TestBackend rende
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run --release --example genlog -- --size 1G --out testdata/big-1g.log
-cargo run -- testdata/big-1g.log --debug   # writes ./hem-debug.log
+cargo run -- testdata/big-1g.log --debug   # writes ./hem-debug.log (--debug=PATH for another file)
 ```
 
 Layout: `crates/hem-core` (no terminal deps: indexing, parsing, search,

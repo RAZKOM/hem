@@ -124,18 +124,6 @@ impl FieldPredicate {
             (">", Op::Gt),
             ("~", Op::Match),
         ];
-        if let Some(key) = expr.strip_suffix('?') {
-            if key.is_empty() {
-                return Err(bad("missing key"));
-            }
-            return Ok(Self {
-                key: key.to_string(),
-                op: Op::Exists,
-                value: String::new(),
-                number: None,
-                regex: None,
-            });
-        }
         let mut found: Option<(usize, &str, Op)> = None;
         for (tok, op) in OPS {
             if let Some(pos) = expr.find(tok) {
@@ -149,6 +137,20 @@ impl FieldPredicate {
             }
         }
         let Some((pos, tok, op)) = found else {
+            // `key?` asks whether the field exists. Only without an
+            // operator: in `msg~errors?` the `?` belongs to the regex.
+            if let Some(key) = expr.strip_suffix('?') {
+                if key.is_empty() {
+                    return Err(bad("missing key"));
+                }
+                return Ok(Self {
+                    key: key.to_string(),
+                    op: Op::Exists,
+                    value: String::new(),
+                    number: None,
+                    regex: None,
+                });
+            }
             return Err(bad(
                 "expected key=value, key!=value, key~regex, key<n, key>=n or key?",
             ));
@@ -484,6 +486,17 @@ mod tests {
         );
         assert!(FieldPredicate::parse("nonsense").is_err());
         assert!(FieldPredicate::parse("=x").is_err());
+        // A `?` that ends a regex or a value is not the "exists" test.
+        let p = FieldPredicate::parse("msg~errors?").unwrap();
+        assert_eq!(p.op, Op::Match);
+        assert!(p.matches(br#"{"msg":"3 errors"}"#, Format::Json));
+        assert!(p.matches(br#"{"msg":"1 error"}"#, Format::Json));
+        assert!(!p.matches(br#"{"msg":"fine"}"#, Format::Json));
+        // A logfmt key inside an earlier quoted value is not the field.
+        let p = FieldPredicate::parse("user=alice").unwrap();
+        assert!(p.matches(br#"msg="retry user=bob failed" user=alice"#, Format::Logfmt));
+        let p = FieldPredicate::parse("user=bob").unwrap();
+        assert!(!p.matches(br#"msg="retry user=bob failed" user=alice"#, Format::Logfmt));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 
 use hem_core::cluster::{Clusters, Template};
-use hem_core::collapse::shape_hash;
+use hem_core::collapse::repeat_key;
 use hem_core::filter::{FieldPredicate, Filter, FilterSpec, Matcher, TemplateMatch};
 use hem_core::format::Format;
 use hem_core::merge::Merged;
@@ -35,6 +35,8 @@ use crate::RunOptions;
 
 /// Maximum lines expanded inline for a collapsed run.
 pub const MAX_EXPAND: usize = 500;
+/// Columns moved by one sideways scroll.
+pub const HSCROLL_STEP: usize = 8;
 /// With "confirm before quitting" on, the second quit press must come
 /// within this long of the first.
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
@@ -60,6 +62,9 @@ pub enum Hit {
     Action(Action),
     ModalItem(usize),
     ModalClose,
+    /// Anywhere inside a modal's box that is not an item: swallows the
+    /// click so it reaches neither the widgets underneath nor "outside".
+    ModalBody,
     TemplateRow(usize),
     TemplateHeader(usize),
     Prompt,
@@ -96,6 +101,9 @@ pub struct Tab {
     pub top: usize,
     pub cursor: usize,
     pub hscroll: usize,
+    /// Furthest useful sideways scroll for the rows drawn in the last
+    /// frame (set by the renderer).
+    pub hscroll_max: usize,
     pub follow: bool,
     pub wrap: bool,
     pub columns: bool,
@@ -122,6 +130,9 @@ pub struct Tab {
     pub last_len: usize,
     pub member_cache: HashMap<usize, Vec<Row>>,
     pub pending_anchor: Option<(SourceId, u64)>,
+    /// Where the cursor was before the view became empty.  An empty view
+    /// has no row to anchor on, so the next rebuild falls back to this.
+    parked_anchor: Option<(SourceId, u64)>,
     pub view_gen: u32,
     /// Field-column layout; `None` until computed for the current view.
     pub col_layout: Option<ColumnLayout>,
@@ -216,6 +227,8 @@ impl Tab {
             top: 0,
             cursor: 0,
             hscroll: 0,
+            // No limit until a frame has measured the lines.
+            hscroll_max: usize::MAX,
             follow,
             wrap,
             columns,
@@ -236,6 +249,7 @@ impl Tab {
             last_len: 0,
             member_cache: HashMap::new(),
             pending_anchor: None,
+            parked_anchor: None,
             view_gen,
             col_layout: None,
             col_sampled_len: 0,
@@ -296,7 +310,15 @@ impl Tab {
         let before = self.pin_pos.clone();
         if !self.base.is_merged() {
             for (i, &(src, line)) in self.pins.iter().enumerate() {
-                if self.pin_pos[i] != PinPos::Unknown || n == 0 {
+                if self.pin_pos[i] != PinPos::Unknown {
+                    continue;
+                }
+                if n == 0 {
+                    // Nothing to look up in.  Once the view is known to be
+                    // empty, every pin is filtered out.
+                    if complete {
+                        self.pin_pos[i] = PinPos::Hidden;
+                    }
                     continue;
                 }
                 let p = self.view.row_for_line(src, line);
@@ -524,7 +546,7 @@ impl Tab {
                 .line(row.line() as usize)
                 .map(|l| l.into_owned())
                 .unwrap_or_default();
-            let key = shape_hash(&rep);
+            let key = repeat_key(&rep, parse_line(&rep, fmt, year).level);
             let mut l = row.line() as usize + 1;
             let mut scanned = 0usize;
             let n = g.line_count();
@@ -533,7 +555,7 @@ impl Tab {
                     let line: &[u8] = &line;
                     let meta = parse_line(line, fmt, year);
                     if self.filter.matches(line, &meta, fmt) {
-                        if shape_hash(line) == key {
+                        if repeat_key(line, meta.level) == key {
                             out.push(Row::new(l as u64, row.source(), 1));
                         } else if !self.base.is_merged() {
                             // Consecutive (in filtered order) means the run ended.
@@ -911,7 +933,8 @@ impl App {
             spec.until = t.filter.until.map(fmt);
             let cursor = t
                 .pending_anchor
-                .or_else(|| t.view.row(t.cursor).map(|r| (r.source(), r.line())));
+                .or_else(|| t.view.row(t.cursor).map(|r| (r.source(), r.line())))
+                .or(t.parked_anchor);
             let mut st = TabState {
                 key,
                 filter: spec,
@@ -1106,6 +1129,7 @@ impl App {
                 t.view_gen = g;
                 t.top = 0;
                 t.cursor = 0;
+                t.parked_anchor = None;
                 t.expanded.clear();
                 t.member_cache.clear();
                 t.meta.clear();
@@ -1121,10 +1145,20 @@ impl App {
                         t.cursor = pos.min(n - 1);
                         t.top = t.cursor.saturating_sub(t.last_height / 3);
                         t.pending_anchor = None;
+                        t.parked_anchor = None;
                     }
                 } else if t.view.is_complete() && t.base.is_complete() {
-                    t.pending_anchor = None;
+                    // Nothing matches: remember the place for the next
+                    // rebuild, which has no row to take it from.
+                    t.parked_anchor = t.pending_anchor.take();
                 }
+            }
+            // A view that ended up shorter than the cursor position (no
+            // anchor to restore) must not leave the cursor past its end.
+            let n = t.len();
+            if n > 0 && t.cursor >= n && t.pending_anchor.is_none() && t.view.is_complete() {
+                t.cursor = n - 1;
+                t.top = n.saturating_sub(t.last_height.max(1));
             }
             // Follow.
             let n = t.len();
@@ -1268,6 +1302,11 @@ impl App {
             if let Some(c) = &t.clusters {
                 c.cancel();
             }
+            // Tabs after the closed one moved down by one: keep pointing
+            // at the same tab.
+            if i < self.active {
+                self.active -= 1;
+            }
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
             }
@@ -1280,7 +1319,14 @@ impl App {
     pub fn rebuild_view(&mut self) {
         let wake = Arc::clone(&self.wake);
         let t = self.tab_mut();
-        let anchor = t.view.row(t.cursor).map(|r| (r.source(), r.line()));
+        // An anchor still waiting from the previous rebuild is where the
+        // cursor belongs (the cursor itself has not been placed yet).  An
+        // empty view has no row at all, so fall back to the place it held
+        // before it became empty.
+        let anchor = t
+            .pending_anchor
+            .or_else(|| t.view.row(t.cursor).map(|r| (r.source(), r.line())))
+            .or(t.parked_anchor);
         t.view.cancel();
         if let Some(s) = t.search.take() {
             s.cancel();
@@ -1340,6 +1386,18 @@ impl App {
         self.tab().last_height.max(1)
     }
 
+    /// Rows moved by a page key.  A wrapped or expanded row takes several
+    /// lines, so a page is the rows that were on screen, not the pane
+    /// height.
+    fn page_rows(&self) -> usize {
+        let t = self.tab();
+        if (t.wrap || !t.expanded.is_empty()) && !t.last_visible.is_empty() {
+            t.last_visible.len()
+        } else {
+            self.page_size()
+        }
+    }
+
     pub fn set_cursor(&mut self, row: usize) {
         let h = self.page_size();
         let t = self.tab_mut();
@@ -1397,17 +1455,20 @@ impl App {
     pub fn do_action(&mut self, action: Action) {
         self.log_debug(&format!("action: {action:?}"));
         self.mark_dirty();
-        let page = self.page_size();
+        let page = self.page_rows();
         match action {
             Action::ScrollUp => self.scroll_by(-1),
             Action::ScrollDown => self.scroll_by(1),
             Action::ScrollLeft => {
                 let t = self.tab_mut();
-                t.hscroll = t.hscroll.saturating_sub(8);
+                t.hscroll = t.hscroll.saturating_sub(HSCROLL_STEP);
             }
             Action::ScrollRight => {
+                // Stop where the longest line on screen ends, so the way
+                // back is never longer than what was visibly scrolled.
                 let t = self.tab_mut();
-                t.hscroll += 8;
+                let limit = t.hscroll_max.max(t.hscroll);
+                t.hscroll = t.hscroll.saturating_add(HSCROLL_STEP).min(limit);
             }
             Action::PageUp => self.scroll_by(-(page as isize)),
             Action::PageDown => self.scroll_by(page as isize),
@@ -1963,19 +2024,13 @@ impl App {
     }
 
     fn apply_filter_editor(&mut self, st: &FilterEditorState) -> Result<(), String> {
-        let split = |s: &str| -> Vec<String> {
-            s.split("&&")
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect()
-        };
         let spec = FilterSpec {
-            include: split(&st.include.text),
-            exclude: split(&st.exclude.text),
+            include: split_entries(&st.include.text),
+            exclude: split_entries(&st.exclude.text),
             level: st.level,
             since: Some(st.since.text.trim().to_string()).filter(|s| !s.is_empty()),
             until: Some(st.until.text.trim().to_string()).filter(|s| !s.is_empty()),
-            fields: split(&st.fields.text),
+            fields: split_entries(&st.fields.text),
             literal: st.literal,
         };
         let mut f = Filter::from_spec(&spec).map_err(|e| e.to_string())?;
@@ -2195,7 +2250,7 @@ impl App {
                 }
                 KeyCode::Enter => t.templates.filtering = false,
                 KeyCode::Backspace => t.templates.filter.backspace(),
-                KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c) if !is_ctrl(&ev) => {
                     t.templates.filter.insert(c);
                     t.templates.selected = 0;
                 }
@@ -2257,7 +2312,7 @@ impl App {
         let Some(mut modal) = self.modal.take() else {
             return;
         };
-        let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = is_ctrl(&ev);
         let mut keep = true;
         match &mut modal {
             Modal::Prompt { kind, input } => match ev.code {
@@ -2311,7 +2366,6 @@ impl App {
                         (st.focus + FilterEditorState::FIELDS - 1) % FilterEditorState::FIELDS
                 }
                 KeyCode::Enter => match st.focus {
-                    3 => st.cycle_level(true),
                     6 => st.literal = !st.literal,
                     8 => {
                         self.tab_mut().filter = Filter::default();
@@ -2417,7 +2471,10 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::PageDown => *scroll += 10,
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::Tab => *selected_field += 1,
+                KeyCode::Tab => {
+                    let last = self.detail_fields(*row).len().saturating_sub(1);
+                    *selected_field = (*selected_field + 1).min(last);
+                }
                 KeyCode::BackTab => *selected_field = selected_field.saturating_sub(1),
                 KeyCode::Char('n') | KeyCode::Char(']') => {
                     let next = *row_idx + 1;
@@ -2448,9 +2505,7 @@ impl App {
                     self.tab_mut().toggle_pin(r);
                 }
                 KeyCode::Char('*') => {
-                    let t = self.tab();
-                    let line = t.line_bytes(*row);
-                    let fields = hem_core::fields::extract(&line, t.format_for(row.source()));
+                    let fields = self.detail_fields(*row);
                     if let Some((_, v)) = fields.get(*selected_field) {
                         if let Ok(m) = Matcher::new(v, true) {
                             self.tab_mut().highlight = Some(m);
@@ -2465,6 +2520,16 @@ impl App {
         if keep {
             self.modal = Some(modal);
         }
+    }
+
+    /// The fields the detail modal lists for `row`.  The format is decided
+    /// per line, as the modal does: a JSON or logfmt line in a plain-text
+    /// source still has fields.
+    pub fn detail_fields(&self, row: Row) -> Vec<hem_core::fields::Field> {
+        let t = self.tab();
+        let line = t.line_bytes(row);
+        let fmt = t.format_for(row.source()).for_line(&line);
+        hem_core::fields::extract(&line, fmt)
     }
 
     /// Source picker entries matching `query`, as indices for
@@ -2581,8 +2646,10 @@ impl App {
                 self.notice("mouse setting applies on next start");
             }
             SettingItem::Ascii => {
-                self.config.defaults.ascii = !self.config.defaults.ascii;
-                self.ascii = self.config.defaults.ascii;
+                // Flip what is on screen (`--ascii` may have set it for this
+                // run only); the toggle is what gets saved.
+                self.ascii = !self.ascii;
+                self.config.defaults.ascii = self.ascii;
             }
             SettingItem::ConfirmQuit => {
                 self.config.defaults.confirm_quit = !self.config.defaults.confirm_quit;
@@ -2604,16 +2671,23 @@ impl App {
                 }
             }
             PromptKind::Include | PromptKind::Exclude => {
-                if text.is_empty() {
-                    return;
-                }
-                match Matcher::new(text, false) {
-                    Ok(m) => {
+                // The same reading as the filter editor, which shows these
+                // patterns joined by `&&` and splits them again on Apply:
+                // `&&` separates entries, and the tab's "literal" setting
+                // decides whether they are regexes.
+                let literal = self.tab().filter.spec.literal;
+                let parsed: Result<Vec<Matcher>, _> = split_entries(text)
+                    .iter()
+                    .map(|p| Matcher::new(p, literal))
+                    .collect();
+                match parsed {
+                    Ok(ms) if ms.is_empty() => {}
+                    Ok(ms) => {
                         let t = self.tab_mut();
                         if kind == PromptKind::Include {
-                            t.filter.include.push(m);
+                            t.filter.include.extend(ms);
                         } else {
-                            t.filter.exclude.push(m);
+                            t.filter.exclude.extend(ms);
                         }
                         t.filter.sync_spec();
                         self.rebuild_view();
@@ -2622,13 +2696,15 @@ impl App {
                 }
             }
             PromptKind::Field => {
-                if text.is_empty() {
-                    return;
-                }
-                match FieldPredicate::parse(text) {
-                    Ok(p) => {
+                let parsed: Result<Vec<FieldPredicate>, _> = split_entries(text)
+                    .iter()
+                    .map(|p| FieldPredicate::parse(p))
+                    .collect();
+                match parsed {
+                    Ok(ps) if ps.is_empty() => {}
+                    Ok(ps) => {
                         let t = self.tab_mut();
-                        t.filter.fields.push(p);
+                        t.filter.fields.extend(ps);
                         t.filter.sync_spec();
                         self.rebuild_view();
                     }
@@ -2737,12 +2813,22 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = self.hit_at(x, y);
+                if self.modal.is_some() {
+                    // A modal owns the mouse.  Tabs, chips, the minimap and
+                    // the rest are still registered underneath it, so only
+                    // the modal's own regions count; a click anywhere else
+                    // is a click outside, which closes it.
+                    self.minimap_drag = false;
+                    match hit {
+                        Some(h @ (Hit::ModalItem(_) | Hit::ModalClose)) => self.click(h, x, y),
+                        Some(Hit::ModalBody | Hit::Prompt) => {}
+                        _ => self.modal = None,
+                    }
+                    return;
+                }
                 self.minimap_drag = matches!(hit, Some(Hit::Minimap { .. } | Hit::Track { .. }));
                 if let Some(h) = hit {
                     self.click(h, x, y);
-                } else if self.modal.is_some() {
-                    // Click outside a modal closes it.
-                    self.modal = None;
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -2798,6 +2884,7 @@ impl App {
             Hit::Action(a) => self.do_action(a),
             Hit::ModalItem(i) => self.modal_item_click(i),
             Hit::ModalClose => self.modal = None,
+            Hit::ModalBody => {}
             Hit::TemplateRow(i) => {
                 let t = self.tab_mut();
                 if t.templates.selected == i {
@@ -2900,9 +2987,25 @@ impl App {
     }
 }
 
+/// Split a filter row or prompt into its entries: `&&` separates them,
+/// blank ones are dropped.
+fn split_entries(text: &str) -> Vec<String> {
+    text.split("&&")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// True for a Ctrl chord. AltGr arrives as Ctrl+Alt on Windows, and on
+/// Swedish, German or French keyboards it is how `[ ] { } \ | @` are typed:
+/// that is text, not a control chord.
+fn is_ctrl(ev: &KeyEvent) -> bool {
+    ev.modifiers.contains(KeyModifiers::CONTROL) && !ev.modifiers.contains(KeyModifiers::ALT)
+}
+
 /// Apply a key event to a text input (shared by prompts and editors).
 pub fn edit_input(input: &mut Input, ev: &KeyEvent) {
-    let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+    let ctrl = is_ctrl(ev);
     match ev.code {
         KeyCode::Char('u') if ctrl => input.kill_to_start(),
         KeyCode::Char('w') if ctrl => input.delete_word(),

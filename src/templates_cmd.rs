@@ -105,10 +105,12 @@ pub fn run(args: TemplatesArgs, _config: Option<&Path>) -> Result<ExitCode> {
             }
             return Ok(());
         }
+        // Sized for what is printed: the count scaled by the sampling
+        // stride, not the sampled count.
         let width = templates
             .iter()
             .take(args.top)
-            .map(|t| t.count.to_string().len())
+            .map(|t| (t.count * stride).to_string().len())
             .max()
             .unwrap_or(5)
             .max(5)
@@ -160,14 +162,52 @@ fn serde_json_line(
     first: u64,
     last: u64,
 ) -> String {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let lv: Vec<String> = levels
         .iter()
-        .map(|(k, v)| format!("\"{}\":{v}", esc(k)))
+        .map(|(k, v)| format!("\"{}\":{v}", json_escape(k)))
         .collect();
     format!(
         "{{\"template\":\"{}\",\"count\":{count},\"levels\":{{{}}},\"first_line\":{first},\"last_line\":{last}}}",
-        esc(template),
+        json_escape(template),
         lv.join(",")
     )
+}
+
+/// Escape `s` for a JSON string.  Control characters have to be escaped
+/// too: a template can hold whatever bytes the log had (an ESC from a
+/// colour code, a NUL), and a raw one makes the line invalid JSON.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_lines_escape_control_characters() {
+        let line = serde_json_line("a\u{1}b \"q\" c:\\d\u{1b}[0m\tend", 3, &[], 1, 2);
+        assert!(
+            !line.chars().any(|c| (c as u32) < 0x20),
+            "raw control character in {line:?}"
+        );
+        assert!(
+            line.contains(r#"a\u0001b \"q\" c:\\d\u001b[0m\tend"#),
+            "{line}"
+        );
+    }
 }

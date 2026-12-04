@@ -4,7 +4,7 @@ mod plain;
 mod templates_cmd;
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{anyhow, Context, Result};
@@ -133,8 +133,10 @@ struct ViewArgs {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Write hem's own debug log to this file (default: ./hem-debug.log).
-    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "hem-debug.log")]
+    /// Write hem's own debug log to ./hem-debug.log, or to --debug=PATH.
+    // The `=` is required: without it `hem --debug a.log b.log` took a.log
+    // for the debug file and appended to the log it was asked to show.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true, default_missing_value = "hem-debug.log")]
     debug: Option<PathBuf>,
 
     /// Force colour output in plain mode even when piped.
@@ -179,7 +181,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return sessions_cmd(a);
     }
     let args = cli.view;
-    let (mut config, config_path) = Config::load(args.config.as_deref())?;
+    let (config, config_path) = Config::load(args.config.as_deref())?;
 
     // Format: builtin or custom.
     let mut format_override: Option<Format> = None;
@@ -254,9 +256,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
     let stdin_is_pipe = !std::io::stdin().is_terminal();
     let plain_mode = args.plain || !std::io::stdout().is_terminal();
-    if args.ascii {
-        config.defaults.ascii = true;
-    }
 
     // Session: restore its state, and its files when none are given.
     let session_name = if args.resume {
@@ -366,7 +365,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
 pub fn expand_globs(args: &[String]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for a in args {
-        if a.contains(['*', '?', '[']) {
+        // A file that exists is that file, whatever its name looks like:
+        // `app[1].log` is a name, and as a pattern it would only match
+        // `app1.log`.
+        if a.contains(['*', '?', '[']) && !Path::new(a).is_file() {
             let mut matched = 0;
             for entry in glob::glob(a).with_context(|| format!("bad glob {a:?}"))? {
                 match entry {

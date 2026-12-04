@@ -128,6 +128,11 @@ pub fn parse_line(line: &[u8], format: Format, default_year: i64) -> LineMeta {
                     } else {
                         raw
                     };
+                    // `"status":0` is an exit or HTTP-ish code, not syslog
+                    // severity 0; only a named status says anything.
+                    if *key == "status" && inner.iter().all(|b| b.is_ascii_digit()) {
+                        continue;
+                    }
                     if let Some(l) = Level::from_bytes(inner) {
                         meta.level = Some(l);
                         meta.level_span = Some((s as u32, e as u32));
@@ -300,6 +305,27 @@ mod tests {
         let m = parse_line(l, Format::Json, 2026);
         assert_eq!(m.ts, Some(civil_to_ms(2026, 10, 13, 10, 2, 11, 0)));
         assert_eq!(m.level, Some(Level::Warn));
+    }
+
+    #[test]
+    fn numeric_status_is_not_a_level() {
+        let m = parse_line(br#"{"status":0,"msg":"job done"}"#, Format::Json, 2026);
+        assert_eq!(m.level, None);
+        let m = parse_line(br#"{"status":"3","msg":"x"}"#, Format::Json, 2026);
+        assert_eq!(m.level, None);
+        let m = parse_line(br#"{"status":"error","msg":"x"}"#, Format::Json, 2026);
+        assert_eq!(m.level, Some(Level::Error));
+        // A real level key still wins, whatever the status says.
+        let m = parse_line(br#"{"status":1,"level":"warn"}"#, Format::Json, 2026);
+        assert_eq!(m.level, Some(Level::Warn));
+    }
+
+    #[test]
+    fn coloured_plain_line() {
+        let l = b"\x1b[2m2026-10-13 10:02:11\x1b[0m \x1b[31mERROR\x1b[0m boom";
+        let m = parse_line(l, Format::Plain, 2026);
+        assert_eq!(m.ts, Some(civil_to_ms(2026, 10, 13, 10, 2, 11, 0)));
+        assert_eq!(m.level, Some(Level::Error));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::collapse::shape_hash;
+use crate::collapse::repeat_key;
 use crate::filter::Filter;
 use crate::format::Format;
 use crate::index::trim_eol;
@@ -984,7 +984,7 @@ fn process_chunk(
             out.ts_max = Some(out.ts_max.map_or(t, |m: i64| m.max(t)));
         }
         if collapse {
-            let k = shape_hash(line);
+            let k = repeat_key(line, meta.level);
             if prev_key == Some(k) {
                 if let Some(last) = out.rows.last_mut() {
                     if last.count() < MAX_COUNT {

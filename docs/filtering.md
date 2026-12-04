@@ -51,7 +51,7 @@ Both take a regular expression ([Rust regex syntax](https://docs.rs/regex/latest
   regex characters, like `GET /api/v1/orders?id=42`. Without it you would
   need `GET /api/v1/orders\?id=42`.
 - **Several at once.** Press `&` again to add another include, or type
-  several in the filter editor separated by `&&`.
+  several separated by `&&`, at the prompt or in the filter editor.
 
 Examples:
 

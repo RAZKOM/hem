@@ -159,6 +159,17 @@ impl Config {
                 ));
             }
         }
+        // `[keys]` and `[colors]` are free-form tables, so a misspelt
+        // action or colour name gets past the unknown-field check above.
+        // Try them on the defaults, as the app will.
+        let key_errors = crate::keymap::KeyMap::default().apply_overrides(&cfg.keys);
+        if let Some(e) = key_errors.first() {
+            return Err(anyhow!("invalid config: {e}"));
+        }
+        let bad_colors = crate::theme::Theme::dark().apply_overrides(&cfg.colors);
+        if let Some(c) = bad_colors.first() {
+            return Err(anyhow!("invalid config: colors: unknown colour {c}"));
+        }
         Ok(cfg)
     }
 
@@ -239,6 +250,21 @@ level_regex = "\\[(\\w+)\\]"
             err.contains("timestamp") || err.contains("unknown variant"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn bad_keys_and_colours_are_errors() {
+        for (text, needle) in [
+            ("[keys]\nnext_eror = \"e\"\n", "next_eror"),
+            ("[keys]\nquit = \"ctrl+shft+q\"\n", "ctrl+shft+q"),
+            ("[colors]\nerorr = \"#ff0000\"\n", "erorr"),
+            ("[colors]\nerror = \"notacolour\"\n", "notacolour"),
+        ] {
+            let err = Config::parse(text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+        // An empty list (unbind) and a valid colour are fine.
+        assert!(Config::parse("[keys]\nhelp = []\n[colors]\nerror = \"#f00\"\n").is_ok());
     }
 
     #[test]

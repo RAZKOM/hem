@@ -23,7 +23,7 @@ pub fn render(app: &mut App, frame: &mut Frame, area: Rect) {
     dim(frame.buffer_mut(), area, &app.theme);
     match modal {
         Modal::Prompt { .. } => {}
-        Modal::Palette { input, selected } => palette(app, frame, area, &input.text, selected),
+        Modal::Palette { input, selected } => palette(app, frame, area, &input, selected),
         Modal::FilterEditor(st) => filter_editor(app, frame, area, &st),
         Modal::Settings { selected } => settings(app, frame, area, selected),
         Modal::Help { scroll } => help(app, frame, area, scroll),
@@ -44,6 +44,9 @@ fn frame_box(app: &mut App, frame: &mut Frame, area: Rect, title: &str, w: u16, 
     let b = block(title, &app.theme, app.ascii);
     let inner = b.inner(r);
     frame.render_widget(b, r);
+    // The whole box takes clicks, so they do not fall through to whatever
+    // is drawn underneath.  Items pushed after this win over it.
+    app.hits.push((r, Hit::ModalBody));
     // Close button in the top-right corner.
     let close = if app.ascii { "[x]" } else { " ✕ " };
     let cx = r.x + r.width.saturating_sub(4);
@@ -75,7 +78,8 @@ fn footer(theme: &Theme, text: &str) -> Line<'static> {
     Line::from(Span::styled(text.to_string(), theme.dim_style()))
 }
 
-fn palette(app: &mut App, frame: &mut Frame, area: Rect, query: &str, selected: usize) {
+fn palette(app: &mut App, frame: &mut Frame, area: Rect, input: &Input, selected: usize) {
+    let query = input.text.as_str();
     let w = area.width.min(70);
     let h = area.height.min(20);
     let inner = frame_box(app, frame, area, "Command palette", w, h);
@@ -137,7 +141,10 @@ fn palette(app: &mut App, frame: &mut Frame, area: Rect, query: &str, selected: 
         )));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    frame.set_cursor_position((inner.x + 3 + query.width() as u16, inner.y));
+    // The input can be edited in the middle (Left / Right / Home / End).
+    let before: String = query.chars().take(input.cursor).collect();
+    let col = (before.width() as u16).min(inner.width.saturating_sub(4));
+    frame.set_cursor_position((inner.x + 3 + col, inner.y));
 }
 
 fn filter_editor(app: &mut App, frame: &mut Frame, area: Rect, st: &FilterEditorState) {
@@ -248,7 +255,11 @@ fn filter_editor(app: &mut App, frame: &mut Frame, area: Rect, st: &FilterEditor
             theme.fg_style(theme.warning),
         )));
     }
+    // On a short terminal the lower rows are cut off: no hits for those.
     for (i, y) in [0u16, 1, 2, 3, 4, 5, 6].iter().enumerate() {
+        if *y >= inner.height {
+            break;
+        }
         app.hits.push((
             Rect {
                 x: inner.x,
@@ -259,24 +270,26 @@ fn filter_editor(app: &mut App, frame: &mut Frame, area: Rect, st: &FilterEditor
             Hit::ModalItem(i),
         ));
     }
-    app.hits.push((
-        Rect {
-            x: inner.x + lw as u16 + 2,
-            y: inner.y + 8,
-            width: 7,
-            height: 1,
-        },
-        Hit::ModalItem(7),
-    ));
-    app.hits.push((
-        Rect {
-            x: inner.x + lw as u16 + 11,
-            y: inner.y + 8,
-            width: 11,
-            height: 1,
-        },
-        Hit::ModalItem(8),
-    ));
+    if inner.height > 8 {
+        app.hits.push((
+            Rect {
+                x: inner.x + lw as u16 + 2,
+                y: inner.y + 8,
+                width: 7,
+                height: 1,
+            },
+            Hit::ModalItem(7),
+        ));
+        app.hits.push((
+            Rect {
+                x: inner.x + lw as u16 + 11,
+                y: inner.y + 8,
+                width: 11,
+                height: 1,
+            },
+            Hit::ModalItem(8),
+        ));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
     // Cursor in the focused text field.
     let cursor_in = |input: &crate::modal::Input| -> u16 {
@@ -336,15 +349,17 @@ fn settings(app: &mut App, frame: &mut Frame, area: Rect, selected: usize) {
                 },
             ),
         ]));
-        app.hits.push((
-            Rect {
-                x: inner.x,
-                y: inner.y + i as u16,
-                width: inner.width,
-                height: 1,
-            },
-            Hit::ModalItem(i),
-        ));
+        if (i as u16) < inner.height {
+            app.hits.push((
+                Rect {
+                    x: inner.x,
+                    y: inner.y + i as u16,
+                    width: inner.width,
+                    height: 1,
+                },
+                Hit::ModalItem(i),
+            ));
+        }
     }
     lines.push(Line::from(""));
     let path = app
@@ -424,6 +439,11 @@ fn help(app: &mut App, frame: &mut Frame, area: Rect, scroll: usize) {
     let total = lines.len();
     let visible = inner.height as usize;
     let scroll = scroll.min(total.saturating_sub(visible));
+    // Store the clamped offset: scrolling past the end must not have to
+    // be undone key by key before scrolling up does anything.
+    if let Some(Modal::Help { scroll: stored }) = app.modal.as_mut() {
+        *stored = scroll;
+    }
     let shown: Vec<Line> = lines.into_iter().skip(scroll).take(visible).collect();
     frame.render_widget(Paragraph::new(shown), inner);
 }
@@ -658,6 +678,9 @@ fn detail(
 
     // Fields table.
     let fields = hem_core::fields::extract(&raw, fmt);
+    // Another line may have fewer fields than the one the selection was
+    // made on.
+    let selected_field = selected_field.min(fields.len().saturating_sub(1));
     let mut field_rows: Vec<usize> = Vec::new();
     if !fields.is_empty() {
         lines.push(Line::from(""));
@@ -742,6 +765,16 @@ fn detail(
 
     let visible = inner.height as usize;
     let scroll = scroll.min(lines.len().saturating_sub(visible));
+    // Store the clamped values (see `help`).
+    if let Some(Modal::Detail {
+        scroll: stored,
+        selected_field: field,
+        ..
+    }) = app.modal.as_mut()
+    {
+        *stored = scroll;
+        *field = selected_field;
+    }
     for (i, fr) in field_rows.iter().enumerate() {
         if *fr >= scroll && *fr < scroll + visible {
             app.hits.push((
