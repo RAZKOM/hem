@@ -177,8 +177,8 @@ pub fn parse_line(line: &[u8], format: Format, default_year: i64) -> LineMeta {
                 }
                 if let Some(q) = memchr::memchr(b'"', &line[ts.end..]) {
                     let after = ts.end + q + 1;
-                    if let Some(q2) = memchr::memchr(b'"', &line[after..]) {
-                        let st = after + q2 + 2;
+                    if let Some(q2) = fields::quote_end(line, after) {
+                        let st = q2 + 2;
                         if let Some(code) = line.get(st..st + 3) {
                             if code.iter().all(|b| b.is_ascii_digit()) && meta.level.is_none() {
                                 meta.level = Some(match code[0] {

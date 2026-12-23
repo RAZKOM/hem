@@ -10,7 +10,7 @@ use ratatui::Frame;
 use hem_core::timeline::Counts;
 use hem_core::Level;
 
-use crate::app::{App, Hit, PinPos, Tab};
+use crate::app::{App, Hit, PinPos};
 
 /// Highest severity present in a bucket.
 pub fn top_level(c: &Counts) -> Option<Level> {
@@ -113,23 +113,6 @@ fn bar(len: u8, width: usize, ascii: bool) -> String {
     s
 }
 
-/// Timestamp of a row, inherited from up to four rows above it.
-fn row_ts(t: &Tab, row: usize) -> Option<i64> {
-    let start = row.saturating_sub(4);
-    let chunk = t.view.chunk(start, row + 1);
-    for k in (0..chunk.len()).rev() {
-        let m = hem_core::parse::parse_line(
-            chunk.line(k),
-            t.format_for(chunk.row(k).source()),
-            t.view.default_year(),
-        );
-        if let Some(ts) = m.ts {
-            return Some(ts);
-        }
-    }
-    None
-}
-
 /// Most pins marked on the minimap (each costs a row lookup per frame).
 const MAX_PIN_MARKS: usize = 64;
 
@@ -144,21 +127,23 @@ pub fn render(app: &mut App, frame: &mut Frame, area: Rect) {
     let hist = t.view.histogram();
     let cells = cells(&hist, n);
     let len = t.len();
+    let cell_of_row = |row: usize| t.view.timeline_key(row).map(|key| hist.cell_of(key, n));
     // Viewport indicator: which cells does the visible range cover?
-    let (v0, v1) = if len == 0 {
-        (0usize, 0usize)
+    let viewport = if len == 0 || hist.total == 0 {
+        None
     } else {
         let top = t.top.min(len - 1);
         let bottom = (t.top + t.last_height.max(1)).min(len).saturating_sub(1);
-        if hist.is_time() && hist.total > 0 {
-            let a = row_ts(t, top).map(|ts| hist.cell_of(ts, n)).unwrap_or(0);
-            let b = row_ts(t, bottom).map(|ts| hist.cell_of(ts, n)).unwrap_or(a);
-            (a.min(b), a.max(b))
+        // Rows above the first timestamp have no place of their own.
+        // The last row ends where the log does, also when it stands for a
+        // long run of lines.
+        let b = if bottom + 1 == len {
+            n - 1
         } else {
-            let a = top * n / len.max(1);
-            let b = bottom * n / len.max(1);
-            (a.min(n - 1), b.min(n - 1))
-        }
+            cell_of_row(bottom).unwrap_or(0)
+        };
+        let a = cell_of_row(top).unwrap_or(0);
+        Some((a.min(b), a.max(b)))
     };
     // Pinned lines, as cells.
     let mut pinned = vec![false; n];
@@ -168,12 +153,7 @@ pub fn render(app: &mut App, frame: &mut Frame, area: Rect) {
             _ => None,
         });
         for r in rows.take(MAX_PIN_MARKS) {
-            let cell = if hist.is_time() && hist.total > 0 {
-                row_ts(t, r).map(|ts| hist.cell_of(ts, n))
-            } else {
-                (r * n).checked_div(len)
-            };
-            if let Some(c) = cell {
+            if let Some(c) = cell_of_row(r) {
                 pinned[c.min(n - 1)] = true;
             }
         }
@@ -181,7 +161,7 @@ pub fn render(app: &mut App, frame: &mut Frame, area: Rect) {
     let bar_w = (area.width - 1) as usize;
     let mut lines = Vec::with_capacity(n);
     for (i, (h, lvl, _)) in cells.iter().enumerate() {
-        let in_view = i >= v0 && i <= v1 && len > 0;
+        let in_view = viewport.is_some_and(|(a, b)| (a..=b).contains(&i));
         let marker = if pinned[i] {
             let mut s = theme.fg_style(theme.pin).add_modifier(Modifier::BOLD);
             if in_view && !theme.is_mono() {

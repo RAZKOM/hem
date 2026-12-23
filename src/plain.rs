@@ -132,6 +132,10 @@ fn run_inner(opts: PlainOptions) -> Result<ExitCode> {
             if s.view.is_finished() && s.printed >= s.view.len() {
                 break;
             }
+            // Nothing more to print for now.  With a slow pipe
+            // (`kubectl logs -f | hem --plain`) it can stay that way for
+            // long, so what there is must not sit in the buffer.
+            ctx.out.flush()?;
             let _ = rx.recv_timeout(Duration::from_millis(100));
             while rx.try_recv().is_ok() {}
         }

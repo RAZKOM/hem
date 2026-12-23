@@ -9,6 +9,8 @@ use ratatui::Terminal;
 use hem_core::Source;
 use hem_tui::app::App;
 use hem_tui::config::Config;
+use hem_tui::keymap::Action;
+use hem_tui::modal::Modal;
 use hem_tui::{ui, RunOptions};
 
 const SAMPLE: &str = "\
@@ -1200,4 +1202,186 @@ fn colour_codes_in_a_log_are_not_drawn() {
     assert!(!body.contains("[31m") && !body.contains("[0m"), "{body}");
     // The level was detected through the colour code.
     assert!(body.contains("1 errors"), "{body}");
+}
+
+#[test]
+fn pasted_text_reaches_every_input() {
+    let mut app = app_with(SAMPLE, false);
+    // The palette starts over at the first match, as it does for typing.
+    key(&mut app, ':');
+    key_code(&mut app, KeyCode::Down);
+    key_code(&mut app, KeyCode::Down);
+    app.handle_paste("quit");
+    match &app.modal {
+        Some(Modal::Palette { input, selected }) => {
+            assert_eq!((input.text.as_str(), *selected), ("quit", 0));
+        }
+        other => panic!("{other:?}"),
+    }
+    key_code(&mut app, KeyCode::Esc);
+    // The source picker filters by what is pasted.
+    app.do_action(Action::Sources);
+    app.handle_paste("app");
+    match &app.modal {
+        Some(Modal::Sources { filter, .. }) => assert_eq!(filter.text, "app"),
+        other => panic!("{other:?}"),
+    }
+    key_code(&mut app, KeyCode::Esc);
+    key_code(&mut app, KeyCode::Esc);
+    // And so does the filter of the templates view.
+    key(&mut app, 't');
+    key(&mut app, '/');
+    app.handle_paste("disk quota");
+    assert_eq!(app.tab().templates.filter.text, "disk quota");
+}
+
+#[test]
+fn an_expanded_run_lists_lines_kept_by_inheritance() {
+    // The frames have no level of their own: `level >= error` keeps them
+    // because of the ERROR above, and expanding the run must agree.
+    let text = "\
+2026-10-13 10:00:00 INFO start
+2026-10-13 10:00:01 ERROR boom
+\tat frame 1
+\tat frame 2
+\tat frame 3
+2026-10-13 10:00:02 INFO on
+\tat frame 4
+2026-10-13 10:00:03 ERROR again
+";
+    let spec = hem_core::filter::FilterSpec {
+        level: Some(hem_core::Level::Error),
+        ..Default::default()
+    };
+    let mut app = app_from(
+        vec![Source::from_bytes("app.log", text.as_bytes().to_vec())],
+        Config::default(),
+        true,
+        false,
+        spec,
+    );
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 3);
+    let row = app.tab().view.row(1).unwrap();
+    assert_eq!((row.line(), row.count()), (2, 3));
+    let lines: Vec<u64> = app.tab_mut().members(1).iter().map(|r| r.line()).collect();
+    assert_eq!(lines, [2, 3, 4]);
+}
+
+#[test]
+fn pins_do_not_move_to_other_lines_when_a_file_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.log"), dir.path().join("b.log"));
+    std::fs::write(&a, "a one\na two\na three\n").unwrap();
+    std::fs::write(&b, "b one\nb two\nb three\n").unwrap();
+    let opts = hem_core::SourceOptions {
+        poll_interval: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let sources = [&a, &b]
+        .map(|p| Source::open(p, opts.clone()).unwrap())
+        .to_vec();
+    let mut app = app_from(sources, Config::default(), false, false, Default::default());
+    app.merge_all();
+    settle(&mut app);
+    for (src, line) in [(0, 1), (1, 1), (1, 2)] {
+        app.tab_mut()
+            .toggle_pin(hem_core::view::Row::new(line, src, 1));
+    }
+    let gen = app.tab().view.generation();
+    std::fs::write(&a, "").unwrap();
+    std::fs::write(&a, "new one\nnew two\nnew three\nnew four\n").unwrap();
+    let start = Instant::now();
+    while app.tab().view.generation() == gen || app.tab().len() < 7 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+        app.tick();
+    }
+    app.tick();
+    // a.log starts over, so its pin is gone. b.log did not change.
+    assert_eq!(app.tab().pins, [(1, 1), (1, 2)]);
+    let told = app
+        .notices
+        .iter()
+        .any(|n| n.text.contains("1 pin(s) removed"));
+    assert!(told, "{:?}", app.notices);
+}
+
+#[test]
+fn the_minimap_leads_to_the_lines_it_shows() {
+    // No timestamps, so the minimap shows positions in the file. All
+    // errors are in its last tenth.
+    let text: String = (0..1000)
+        .map(|i| format!("{} number {i}\n", if i >= 900 { "ERROR" } else { "INFO" }))
+        .collect();
+    let spec = hem_core::filter::FilterSpec {
+        level: Some(hem_core::Level::Error),
+        ..Default::default()
+    };
+    let mut app = app_from(
+        vec![Source::from_bytes("app.log", text.into_bytes())],
+        Config::default(),
+        false,
+        false,
+        spec,
+    );
+    settle(&mut app);
+    assert_eq!(app.tab().len(), 100);
+    app.minimap = true;
+    let lines = render(&mut app, 100, 43);
+    let cell = |app: &App, want: usize| {
+        hit_rect(
+            app,
+            |h| matches!(h, hem_tui::app::Hit::Minimap { cell, .. } if *cell == want),
+        )
+    };
+    let Some(cells) = app.hits.iter().find_map(|(_, h)| match h {
+        hem_tui::app::Hit::Minimap { cells, .. } => Some(*cells),
+        _ => None,
+    }) else {
+        panic!("no minimap: {}", joined(&lines));
+    };
+    // The view starts at line 900, so that is where the marker is...
+    let first = cell(&app, cells * 9 / 10);
+    assert_ne!(
+        lines[first.y as usize].chars().nth(first.x as usize),
+        Some(' '),
+        "{}",
+        joined(&lines)
+    );
+    assert_eq!(
+        lines[cell(&app, 0).y as usize]
+            .chars()
+            .nth(first.x as usize),
+        Some(' ')
+    );
+    // ...and a click near the end goes near the end, not past it.
+    let r = cell(&app, cells - 2);
+    click(&mut app, r.x + 1, r.y);
+    let line = app.tab().view.row(app.tab().cursor).unwrap().line();
+    assert!((940..999).contains(&line), "line {line}");
+}
+
+#[test]
+fn closing_the_merged_tab_stops_the_merge() {
+    let sources = vec![
+        Source::from_bytes("a.log", b"2026-10-13 10:00:00 INFO a\n".to_vec()),
+        Source::from_bytes("b.log", b"2026-10-13 10:00:01 INFO b\n".to_vec()),
+    ];
+    let mut app = app_from(sources, Config::default(), false, false, Default::default());
+    app.merge_all();
+    settle(&mut app);
+    let merged = match &app.tab().base {
+        hem_core::view::Base::Merged(m) => std::sync::Arc::downgrade(m),
+        _ => panic!("not merged"),
+    };
+    app.close_tab(app.active);
+    let start = Instant::now();
+    while merged.upgrade().is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the merge is still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyEventKind};
 
 use app::App;
@@ -47,13 +47,16 @@ pub struct RunOptions {
 
 /// Run the full-screen application until the user quits.
 pub fn run(opts: RunOptions) -> Result<()> {
-    let debug = opts.debug_log.as_ref().and_then(|p| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .ok()
-    });
+    let debug = match &opts.debug_log {
+        Some(p) => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .with_context(|| format!("--debug: cannot write to {}", p.display()))?,
+        ),
+        None => None,
+    };
     let mut app = App::new(opts)?;
     app.debug = debug;
     let mut term = terminal::setup(app.mouse)?;

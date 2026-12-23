@@ -16,6 +16,76 @@ pub struct Matcher {
     pub text: String,
     pub regex: regex::bytes::Regex,
     pub literal: bool,
+    /// The pattern gives the same answer for a line whether it is matched on
+    /// its own or in the middle of many lines (see `has_text_anchor`).
+    pub(crate) spans_lines: bool,
+}
+
+/// Does a regex contain an upper-case letter that stands for itself?  The
+/// letters of `\W`, `\pL`, `\x4A` or `(?P<Name>...)` do not: `timeout\W` is
+/// as lower-case as `timeout`.
+fn has_upper_case(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // How many characters belong to the escape when it has no
+                // braces: `\pL`, `\x4A`, `\u004A`, `\U0000004A`.
+                let len = match chars.next() {
+                    Some('p' | 'P') => 1,
+                    Some('x') => 2,
+                    Some('u') => 4,
+                    Some('U') => 8,
+                    _ => continue,
+                };
+                if chars.peek() == Some(&'{') {
+                    chars.by_ref().find(|&c| c == '}');
+                } else {
+                    for _ in 0..len {
+                        chars.next();
+                    }
+                }
+            }
+            // Group names and flags: `(?P<Name>`, `(?<Name>`, `(?U)`, `(?U:`.
+            '(' if chars.peek() == Some(&'?') => {
+                chars.by_ref().find(|c| matches!(c, '>' | ')' | ':'));
+            }
+            c if c.is_uppercase() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Can this pattern tell a line on its own from the same line in the
+/// middle of a longer text?  `^` and `$` are compiled to match at every
+/// line, but `\A` and `\z` always mean the whole text, and `(?-m)` turns
+/// the other two back into that.
+fn has_text_anchor(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if matches!(chars.next(), Some('A' | 'z')) {
+                    return true;
+                }
+            }
+            '(' if chars.peek() == Some(&'?') => {
+                let flags: String = chars
+                    .by_ref()
+                    .take_while(|c| !matches!(c, '>' | ')' | ':'))
+                    .collect();
+                if flags
+                    .split_once('-')
+                    .is_some_and(|(_, off)| off.contains('m'))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 impl Matcher {
@@ -23,7 +93,11 @@ impl Matcher {
     /// "smart": a pattern with no upper-case letters matches case-
     /// insensitively.
     pub fn new(text: &str, literal: bool) -> Result<Self> {
-        let smart_ci = !text.chars().any(|c| c.is_uppercase());
+        let smart_ci = if literal {
+            !text.chars().any(|c| c.is_uppercase())
+        } else {
+            !has_upper_case(text)
+        };
         let body = if literal {
             regex::escape(text)
         } else {
@@ -51,6 +125,7 @@ impl Matcher {
             text: text.to_string(),
             regex,
             literal,
+            spans_lines: literal || !has_text_anchor(text),
         })
     }
 
@@ -163,7 +238,7 @@ impl FieldPredicate {
         let regex = match op {
             Op::Match | Op::NotMatch => Some(
                 regex::RegexBuilder::new(&value)
-                    .case_insensitive(!value.chars().any(|c| c.is_uppercase()))
+                    .case_insensitive(!has_upper_case(&value))
                     .build()
                     .map_err(|e| Error::Regex {
                         pattern: value.clone(),
@@ -560,5 +635,29 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn escapes_do_not_count_as_upper_case() {
+        // `\W`, `\S`, `\pL` are classes, not letters the user typed.
+        for p in [r"timeout\W", r"\Stimeout", r"timeout\B", r"\p{Lu}?timeout"] {
+            let m = Matcher::new(p, false).unwrap();
+            assert!(m.is_match(b"a TIMEOUT!TIMEOUTs"), "{p}");
+        }
+        assert!(Matcher::new(r"(?P<Name>timeout)\x4A?", false)
+            .unwrap()
+            .is_match(b"TIMEOUT"));
+        // Real upper-case letters still make it case-sensitive, also after
+        // an escape or an escaped backslash.
+        for p in [r"\sTimeout", r"\\Timeout", r"\p{Lu}Imeout", r"\x54Imeout"] {
+            let m = Matcher::new(p, false).unwrap();
+            assert!(!m.is_match(b" \\timeout TIMEOUT"), "{p}");
+        }
+        // In literal text a backslash is just a character.
+        assert!(!Matcher::new(r"C:\Temp", true)
+            .unwrap()
+            .is_match(br"c:\temp"));
+        let p = FieldPredicate::parse(r"msg~time\Wout").unwrap();
+        assert!(p.matches(br#"{"msg":"TIME-OUT"}"#, Format::Json));
     }
 }

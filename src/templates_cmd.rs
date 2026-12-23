@@ -9,8 +9,9 @@ use anyhow::{anyhow, Result};
 use clap::Args;
 
 use hem_core::cluster::{self, Clusters};
-use hem_core::source::{Source, SourceOptions};
+use hem_core::source::{Notice, Source, SourceOptions};
 use hem_core::view::Base;
+use hem_tui::config::Config;
 
 #[derive(Args, Debug, Clone)]
 pub struct TemplatesArgs {
@@ -30,7 +31,8 @@ pub struct TemplatesArgs {
     #[arg(long, default_value_t = 2_000_000)]
     cap: usize,
 
-    /// Line format: auto, json, logfmt, syslog, nginx, plain.
+    /// Line format: auto, json, logfmt, syslog, nginx, plain, or a custom
+    /// format name from the config.
     #[arg(long, default_value = "auto")]
     format: String,
 
@@ -39,16 +41,8 @@ pub struct TemplatesArgs {
     json: bool,
 }
 
-pub fn run(args: TemplatesArgs, _config: Option<&Path>) -> Result<ExitCode> {
-    let format = if args.format == "auto" {
-        None
-    } else {
-        Some(
-            args.format
-                .parse::<hem_core::format::Format>()
-                .map_err(|e| anyhow!("{e}"))?,
-        )
-    };
+pub fn run(args: TemplatesArgs, config: Option<&Path>) -> Result<ExitCode> {
+    let format = crate::select_format(&args.format, || Ok(Config::load(config)?.0))?;
     let src = Source::open(
         &args.file,
         SourceOptions {
@@ -152,7 +146,16 @@ pub fn run(args: TemplatesArgs, _config: Option<&Path>) -> Result<ExitCode> {
         Err(e) => return Err(e.into()),
     }
     out.flush().ok();
-    Ok(ExitCode::SUCCESS)
+    // A file that could only be read in part (a damaged `.gz`) gives counts
+    // for that part: say so, as plain mode does.
+    let mut code = ExitCode::SUCCESS;
+    for n in src.take_notices() {
+        if let Notice::Error(e) = n {
+            eprintln!("hem: {}: {e}", src.name());
+            code = ExitCode::from(1);
+        }
+    }
+    Ok(code)
 }
 
 fn serde_json_line(

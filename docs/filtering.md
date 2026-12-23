@@ -45,7 +45,8 @@ Both take a regular expression ([Rust regex syntax](https://docs.rs/regex/latest
 
 - **Smart case.** An all-lowercase pattern ignores case (`timeout` matches
   `Timeout` and `TIMEOUT`). A pattern with any upper-case letter is
-  case-sensitive (`ERROR` does not match `error`).
+  case-sensitive (`ERROR` does not match `error`). Escapes such as `\W` and
+  `\S` do not count as upper case.
 - **Literal text.** Turn on "literal" in the filter editor (`F`), or pass
   `--literal`, to match text exactly. Use it when a pattern is full of
   regex characters, like `GET /api/v1/orders?id=42`. Without it you would
@@ -96,7 +97,12 @@ Set it in the filter editor (`F`) or with `--since` / `--until`.
 | `Oct 13 10:30:00` | syslog form |
 | `1760351400` | epoch seconds (millis work too) |
 
-Timestamps without a time zone are treated as UTC.
+Timestamps without a time zone are treated as UTC. That goes for the log as
+well: if it is written in local time without a zone, `15m` and `now` are off
+by your UTC offset, so give the time as the log shows it (`10:30`) instead.
+
+Dates without a year (syslog) are taken to be the most recent ones: read in
+January, `Dec 31` is last year's.
 
 `L` (go to) takes the same formats when you only want to jump to a time
 without hiding anything.
@@ -131,7 +137,8 @@ Details worth knowing:
   - nginx / Apache: `remote_addr`, `ident`, `user`, `time`, `request`,
     `method`, `path`, `protocol`, `status`, `bytes`, `referer`,
     `user_agent`
-  - syslog: `host`, `app`, `pid`, `msg`
+  - syslog: `host`, `app`, `pid`, `msg`, and for RFC 5424 lines also `msgid`
+    and `sd` (the structured data)
 - **Not sure what the keys are called?** Open a line with `Enter`. The
   detail view lists every field with its value. `Tab` picks a field and `*`
   highlights its value everywhere.

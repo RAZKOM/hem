@@ -678,3 +678,211 @@ fn a_last_line_without_newline_is_printed() {
     let (out, err) = follow(&[p.to_str().unwrap()], || {});
     assert_eq!(out, "a\nb\nno newline at the end\n", "{err}");
 }
+
+/// Run hem with a temp dir of its own, so that leftovers can be counted.
+fn hem_with_temp(dir: &std::path::Path) -> Command {
+    let mut c = hem();
+    c.env("NO_COLOR", "1")
+        .env("TMPDIR", dir)
+        .env("TMP", dir)
+        .env("TEMP", dir);
+    c
+}
+
+fn entries(dir: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect()
+}
+
+#[test]
+fn no_temp_files_are_left_behind() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let gz = dir.path().join("big.log.gz");
+    let f = std::fs::File::create(&gz).unwrap();
+    let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+    for i in 0..400_000 {
+        writeln!(enc, "2026-10-13 10:00:00 INFO line number {i}").unwrap();
+    }
+    enc.finish().unwrap();
+    // `hem big.log.gz | head -1`
+    let mut child = hem_with_temp(&tmp)
+        .args([gz.to_str().unwrap(), "--plain"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert!(first.contains("line number 0"), "{first}");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(entries(&tmp), Vec::<PathBuf>::new(), "after | head");
+    // Read to the end.
+    let out = hem_with_temp(&tmp)
+        .args([gz.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout.iter().filter(|&&b| b == b'\n').count(), 400_000);
+    assert_eq!(entries(&tmp), Vec::<PathBuf>::new(), "after a full read");
+    // Killed while stdin is still open.
+    let mut child = hem_with_temp(&tmp)
+        .args(["--plain", "-f"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"INFO hello\n").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim_end(), "INFO hello");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(entries(&tmp), Vec::<PathBuf>::new(), "after a kill");
+}
+
+/// `hem <(command)` passes a pipe by path.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_read_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fifo");
+    assert!(Command::new("mkfifo").arg(&p).status().unwrap().success());
+    let path = p.clone();
+    let writer = std::thread::spawn(move || {
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        for i in 0..1000 {
+            writeln!(f, "INFO line {i}").unwrap();
+        }
+    });
+    let (code, out, err) = run(&[p.to_str().unwrap(), "--plain"]);
+    writer.join().unwrap();
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 1000, "{out}");
+}
+
+/// A program that locks its log makes reads fail on Windows.
+#[cfg(windows)]
+#[test]
+fn a_locked_file_is_an_error_not_a_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("locked.log");
+    std::fs::write(&p, "INFO one\nINFO two\n").unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&p)
+        .unwrap();
+    holder.lock().unwrap();
+    for args in [
+        vec![p.to_str().unwrap(), "--plain"],
+        vec!["templates", p.to_str().unwrap()],
+    ] {
+        let mut child = hem()
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("hem {args:?} hangs");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("locked.log: read:"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn templates_reports_a_damaged_gzip() {
+    let dir = tempfile::tempdir().unwrap();
+    let gz = dir.path().join("cut.log.gz");
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    for i in 0..5000 {
+        writeln!(enc, "INFO request {i} took {}ms", i * 7 % 1000).unwrap();
+    }
+    let bytes = enc.finish().unwrap();
+    std::fs::write(&gz, &bytes[..bytes.len() / 2]).unwrap();
+    let (code, out, err) = run(&["templates", gz.to_str().unwrap()]);
+    assert!(
+        out.contains("request"),
+        "what could be read is shown: {out}"
+    );
+    assert!(err.contains("cut.log.gz: gunzip:"), "{err}");
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn templates_takes_custom_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[formats.pipes]\nbase = \"plain\"\nlevel_regex = '\\|(\\w+)\\|'\n",
+    )
+    .unwrap();
+    let log = dir.path().join("a.log");
+    std::fs::write(&log, "x |error| disk full\nx |error| disk full\n").unwrap();
+    let (code, out, err) = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "templates",
+        log.to_str().unwrap(),
+        "--format",
+        "pipes",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("ERROR"), "{out}");
+    let (code, _, err) = run(&["templates", log.to_str().unwrap(), "--format", "nope"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("nope"), "{err}");
+}
+
+#[test]
+fn piped_lines_are_printed_as_they_arrive() {
+    use std::io::{BufRead, BufReader};
+    for args in [vec!["--plain"], vec!["--plain", "-f", "--level", "info"]] {
+        let mut child = hem()
+            .args(&args)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in out.lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        for i in 0..3 {
+            writeln!(stdin, "INFO line {i}").unwrap();
+            stdin.flush().unwrap();
+            // stdin stays open: the line must come out all the same.
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            if got.is_err() {
+                child.kill().unwrap();
+            }
+            assert_eq!(got, Ok(format!("INFO line {i}")), "{args:?}");
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+}

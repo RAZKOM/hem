@@ -550,9 +550,10 @@ fn row_lines(
     if unlisted > 0 {
         let hint = Span::styled(
             format!(
-                "   {} {} more (open detail for all)",
+                "   {} {} more ({} shows every line)",
                 if ascii { "..." } else { "…" },
-                group(unlisted as u64)
+                group(unlisted as u64),
+                app.keymap.keys_label(Action::ToggleCollapse, ascii),
             ),
             theme.dim_style(),
         );

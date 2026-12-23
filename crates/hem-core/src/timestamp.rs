@@ -5,6 +5,8 @@
 //! mutually consistent for ordering, bucketing and `--since/--until`, and
 //! the original text is what gets displayed.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
 
 /// A detected timestamp: epoch milliseconds plus the byte span in the line.
@@ -233,9 +235,25 @@ fn parse_clf(buf: &[u8], at: usize) -> Option<Ts> {
     })
 }
 
+/// Is `ms` more than a day after now?  (A day, because a local time read as
+/// UTC can be some hours ahead.)
+fn in_the_future(ms: i64) -> bool {
+    const DAY: i64 = 86_400_000;
+    // The last time the clock was read.  Nearly every line is older than
+    // that, and then there is no need to read it again.
+    static NOW: AtomicI64 = AtomicI64::new(0);
+    if ms <= NOW.load(Ordering::Relaxed) + DAY {
+        return false;
+    }
+    let now = Utc::now().timestamp_millis();
+    NOW.store(now, Ordering::Relaxed);
+    ms > now + DAY
+}
+
 /// Syslog / ctime-ish: `Oct 13 10:02:11`, `Oct  3 10:02:11`,
 /// `Oct 13, 2026 10:02:11`, `Oct 13 2026 10:02:11`.  A missing year is
-/// taken from `default_year`.
+/// taken from `default_year`, or is the one before when that would put the
+/// line in the future: read in January, `Dec 31` was last year.
 fn parse_syslog(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
     let mo = month_abbr(buf.get(at..at + 3)?)?;
     if buf.get(at + 3) != Some(&b' ') {
@@ -277,6 +295,7 @@ fn parse_syslog(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
             if closes && valid_date(yy as i64, mo, d) {
                 y = yy as i64;
                 end += 5;
+                year_given = true;
             }
         }
     }
@@ -284,11 +303,12 @@ fn parse_syslog(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
         return None;
     }
     let (off, end) = parse_zone(buf, end);
-    Some(Ts {
-        ms: days_from_civil(y, mo, d) * 86_400_000 + tod + off,
-        start: at,
-        end,
-    })
+    let in_year = |y: i64| days_from_civil(y, mo, d) * 86_400_000 + tod + off;
+    let mut ms = in_year(y);
+    if !year_given && valid_date(y - 1, mo, d) && in_the_future(ms) {
+        ms = in_year(y - 1);
+    }
+    Some(Ts { ms, start: at, end })
 }
 
 /// Epoch seconds / millis / micros / nanos, optionally with a fraction.
@@ -674,5 +694,31 @@ mod tests {
             Some(civil_to_ms(2026, 10, 13, 10, 0, 0, 0))
         );
         assert_eq!(parse_user("garbage"), None);
+    }
+
+    #[test]
+    fn a_date_without_a_year_is_not_in_the_future() {
+        // In January, `Dec 31` lines are from last year.
+        let now = Utc::now();
+        let year = now.year() as i64;
+        let line = |d: DateTime<Utc>| d.format("%b %e %H:%M:%S host app: x").to_string();
+        let ahead = now + chrono::Duration::days(40);
+        let got = find(line(ahead).as_bytes(), ahead.year() as i64)
+            .unwrap()
+            .ms;
+        assert!(got < now.timestamp_millis(), "{got}");
+        let back = now - chrono::Duration::days(1);
+        let got = find(line(back).as_bytes(), year).unwrap().ms;
+        assert_eq!(got / 1000, back.timestamp());
+        // Local times read as UTC can be some hours ahead.
+        let near = now + chrono::Duration::hours(12);
+        let got = find(line(near).as_bytes(), near.year() as i64).unwrap().ms;
+        assert_eq!(got / 1000, near.timestamp());
+        // A year in the line always stands.
+        let l = format!("Oct 13 10:02:11 {} ", year + 1);
+        assert_eq!(
+            find(l.trim_end().as_bytes(), year).map(|t| t.ms),
+            Some(civil_to_ms(year + 1, 10, 13, 10, 2, 11, 0))
+        );
     }
 }

@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -94,6 +94,9 @@ impl Data {
 pub enum SourceKind {
     File,
     Stdin,
+    /// A named pipe or character device given as a path, such as the
+    /// `/dev/fd/63` of `hem <(command)`.
+    Pipe,
     Gzip,
     Memory,
 }
@@ -171,7 +174,6 @@ struct Inner {
     format: Mutex<Option<Format>>,
     follow: bool,
     mmap: bool,
-    _temp: Mutex<Option<tempfile::NamedTempFile>>,
 }
 
 impl std::fmt::Debug for Inner {
@@ -185,7 +187,26 @@ impl std::fmt::Debug for Inner {
 
 /// A log source.  Cheap to clone (it is an `Arc`).
 #[derive(Debug, Clone)]
-pub struct Source(Arc<Inner>);
+pub struct Source(Arc<Handle>);
+
+/// What the clones of a [`Source`] share.  The background threads hold the
+/// `Inner` directly, so that dropping the last clone stops them.
+#[derive(Debug)]
+struct Handle(Arc<Inner>);
+
+impl std::ops::Deref for Handle {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.0.poke();
+    }
+}
 
 /// Read guard over a source's data and index.
 pub struct SourceGuard<'a> {
@@ -285,16 +306,27 @@ impl Source {
         if is_gz {
             return Self::open_gzip(path, opts);
         }
+        if is_stream(&meta) {
+            // Opening a pipe blocks until someone writes to it, so that
+            // happens on the reader thread too.
+            let name = path.display().to_string();
+            return Self::spooled(name, None, SourceKind::Pipe, opts, "read", move || {
+                Ok(Box::new(File::open(path)?))
+            });
+        }
         let name = display_name(&path);
-        let inner = Arc::new(Inner::new(
+        let src = Self::with_inner(Inner::new(
             name,
             Some(path.clone()),
             SourceKind::File,
             &opts,
         ));
-        let src = Source(inner);
-        src.spawn_follower(path, opts, None);
+        src.spawn_follower(Input::Path(path), opts);
         Ok(src)
+    }
+
+    fn with_inner(inner: Inner) -> Self {
+        Source(Arc::new(Handle(Arc::new(inner))))
     }
 
     fn open_gzip(path: PathBuf, opts: SourceOptions) -> Result<Self> {
@@ -302,110 +334,85 @@ impl Source {
             path: path.clone(),
             source: e,
         })?;
-        let temp = tempfile::Builder::new()
-            .prefix("hem-gz-")
-            .tempfile()
-            .map_err(Error::Io)?;
-        let temp_path = temp.path().to_path_buf();
         let name = display_name(&path);
-        let inner = Arc::new(Inner::new(name, Some(path), SourceKind::Gzip, &opts));
-        *inner._temp.lock() = Some(temp);
-        let src = Source(inner);
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let writer_path = temp_path.clone();
-        let src2 = src.clone();
-        let failed = src.clone();
-        crate::crash::spawn(
-            "hem-gunzip",
+        Self::spooled(
+            name,
+            Some(path),
+            SourceKind::Gzip,
+            opts,
+            "gunzip",
             move || {
-                let res = (|| -> std::io::Result<()> {
-                    let mut out = std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(&writer_path)?;
-                    let mut dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file));
-                    let mut buf = vec![0u8; 1 << 20];
-                    loop {
-                        if src2.0.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let n = dec.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        out.write_all(&buf[..n])?;
-                    }
-                    out.flush()
-                })();
-                if let Err(e) = res {
-                    src2.0.push_notice(Notice::Error(format!("gunzip: {e}")));
-                }
-                src2.0.poke();
-                let _ = done_tx.send(());
+                let file = std::io::BufReader::new(file);
+                Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
             },
-            // `done_tx` is dropped while unwinding, which the follower
-            // treats as the end of the input.
-            move || failed.0.poke(),
         )
-        .map_err(Error::Io)?;
-        src.spawn_follower(temp_path, opts, Some(done_rx));
-        Ok(src)
     }
 
     /// Read stdin into a temp file and follow it.
     pub fn stdin(opts: SourceOptions) -> Result<Self> {
-        let temp = tempfile::Builder::new()
-            .prefix("hem-stdin-")
-            .tempfile()
-            .map_err(Error::Io)?;
-        let temp_path = temp.path().to_path_buf();
-        let inner = Arc::new(Inner::new(
-            "stdin".to_string(),
-            None,
-            SourceKind::Stdin,
-            &opts,
-        ));
-        *inner._temp.lock() = Some(temp);
-        let src = Source(inner);
+        let name = "stdin".to_string();
+        Self::spooled(name, None, SourceKind::Stdin, opts, "stdin", || {
+            Ok(Box::new(std::io::stdin()))
+        })
+    }
+
+    /// Copy a stream into a temp file on a thread of its own, and index the
+    /// temp file as it grows.  `what` names the stream in error messages.
+    ///
+    /// The temp file has no name (the OS removes it when its last handle is
+    /// closed), so nothing is left behind however hem ends: a quit while
+    /// the input is still arriving, a closed `| head`, or a kill.
+    fn spooled<R>(
+        name: String,
+        path: Option<PathBuf>,
+        kind: SourceKind,
+        opts: SourceOptions,
+        what: &'static str,
+        open: R,
+    ) -> Result<Self>
+    where
+        R: FnOnce() -> std::io::Result<Box<dyn Read>> + Send + 'static,
+    {
+        let temp = Arc::new(tempfile::tempfile().map_err(Error::Io)?);
+        let src = Self::with_inner(Inner::new(name, path, kind, &opts));
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let writer_path = temp_path.clone();
-        let src2 = src.clone();
-        let failed = src.clone();
+        let out = Arc::clone(&temp);
+        let inner = Arc::clone(&src.0 .0);
+        let failed = Arc::clone(&src.0 .0);
         crate::crash::spawn(
-            "hem-stdin",
+            &format!("hem-{what}"),
             move || {
-                let res = (|| -> std::io::Result<()> {
-                    let mut out = std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(&writer_path)?;
-                    let stdin = std::io::stdin();
-                    let mut lock = stdin.lock();
-                    let mut buf = vec![0u8; 256 * 1024];
-                    loop {
-                        if src2.0.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let n = lock.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        out.write_all(&buf[..n])?;
-                        out.flush()?;
-                        src2.0.poke();
+                let copy = || -> std::io::Result<()> {
+                    let mut input = open()?;
+                    let mut buf = vec![0u8; 1 << 20];
+                    let mut at = 0u64;
+                    while !inner.stop.load(Ordering::Relaxed) {
+                        let n = match input.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        };
+                        // The follower reads through the same handle, so
+                        // both sides say where instead of sharing a cursor.
+                        crate::paged::write_all_at(&out, &buf[..n], at)?;
+                        at += n as u64;
+                        inner.poke();
                     }
                     Ok(())
-                })();
-                if let Err(e) = res {
-                    src2.0.push_notice(Notice::Error(format!("stdin: {e}")));
+                };
+                if let Err(e) = copy() {
+                    inner.push_notice(Notice::Error(format!("{what}: {e}")));
                 }
-                src2.0.poke();
                 let _ = done_tx.send(());
+                inner.poke();
             },
             // `done_tx` is dropped while unwinding, which the follower
             // treats as the end of the input.
-            move || failed.0.poke(),
+            move || failed.poke(),
         )
         .map_err(Error::Io)?;
-        src.spawn_follower(temp_path, opts, Some(done_rx));
+        src.spawn_follower(Input::Spool(temp, done_rx), opts);
         Ok(src)
     }
 
@@ -430,7 +437,7 @@ impl Source {
             inner.stats.complete.store(true, Ordering::Release);
             inner.stats.eof.store(true, Ordering::Release);
         }
-        Source(Arc::new(inner))
+        Self::with_inner(inner)
     }
 
     /// Append bytes to an in-memory source (tests / pasted input).
@@ -494,7 +501,8 @@ impl Source {
         self.0.stats.complete.load(Ordering::Acquire)
     }
 
-    /// True once a finite input (stdin, gzip, memory) has been fully read.
+    /// True once a finite input (stdin, a pipe, gzip, memory) has been
+    /// fully read.
     pub fn is_eof(&self) -> bool {
         self.0.stats.eof.load(Ordering::Acquire)
     }
@@ -528,7 +536,7 @@ impl Source {
         match self.0.kind {
             SourceKind::File => self.0.follow,
             SourceKind::Memory => !self.0.stop.load(Ordering::Acquire),
-            SourceKind::Stdin | SourceKind::Gzip => !self.is_eof(),
+            SourceKind::Stdin | SourceKind::Pipe | SourceKind::Gzip => !self.is_eof(),
         }
     }
 
@@ -574,14 +582,14 @@ impl Source {
         *self.0.format.lock() = format;
     }
 
-    fn spawn_follower(&self, path: PathBuf, opts: SourceOptions, eof_rx: Option<Receiver<()>>) {
+    fn spawn_follower(&self, input: Input, opts: SourceOptions) {
         let (tx, rx) = mpsc::channel::<()>();
         *self.0.poke.lock() = Some(tx.clone());
-        let inner = Arc::clone(&self.0);
-        let failed = Arc::clone(&self.0);
+        let inner = Arc::clone(&self.0 .0);
+        let failed = Arc::clone(&self.0 .0);
         let _ = crate::crash::spawn(
             &format!("hem-index-{}", inner.name),
-            move || follower_main(inner, path, opts, tx, rx, eof_rx),
+            move || follower_main(inner, input, opts, tx, rx),
             move || {
                 failed.stats.complete.store(true, Ordering::Release);
                 failed.push_notice(Notice::Error("indexing stopped: internal error".into()));
@@ -590,10 +598,12 @@ impl Source {
     }
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-    }
+/// What a follower indexes.
+enum Input {
+    /// A file on disk, which may grow, shrink or be replaced.
+    Path(PathBuf),
+    /// The temp file of a stream, and the signal that all of it is there.
+    Spool(Arc<File>, Receiver<()>),
 }
 
 impl Inner {
@@ -616,7 +626,6 @@ impl Inner {
             format: Mutex::new(None),
             follow: opts.follow,
             mmap: opts.mmap && kind == SourceKind::File,
-            _temp: Mutex::new(None),
         }
     }
 
@@ -643,15 +652,18 @@ impl Inner {
             st.data = Arc::new(Data::Empty);
             st.index.clear();
             st.generation = st.generation.wrapping_add(1);
+            // The new generation goes out last.  Consumers start over when
+            // they see it, and one that then still read the old line count
+            // would take that many lines of the new file as already done.
+            self.stats.complete.store(false, Ordering::Release);
+            self.stats.line_count.store(0, Ordering::Release);
+            self.stats.indexed_bytes.store(0, Ordering::Release);
+            self.stats.total_bytes.store(0, Ordering::Release);
+            *self.format.lock() = None;
             self.stats
                 .generation
                 .store(st.generation, Ordering::Release);
         }
-        self.stats.indexed_bytes.store(0, Ordering::Release);
-        self.stats.total_bytes.store(0, Ordering::Release);
-        self.stats.line_count.store(0, Ordering::Release);
-        self.stats.complete.store(false, Ordering::Release);
-        *self.format.lock() = None;
         self.push_notice(notice);
     }
 }
@@ -660,6 +672,20 @@ fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Is this something to read once from start to end, rather than a file
+/// with a size?
+#[cfg(unix)]
+fn is_stream(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let t = meta.file_type();
+    t.is_fifo() || t.is_char_device()
+}
+
+#[cfg(not(unix))]
+fn is_stream(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Identity of a file (device+inode on Unix, volume+file index on
@@ -709,42 +735,50 @@ fn start_watcher(path: &Path, tx: Sender<()>) -> Option<notify::RecommendedWatch
 /// The first and last 64 bytes of `[0, scanned)`: bytes that stay the same
 /// while a file only grows.  A writer that truncates a file and writes more
 /// than it held before, all between two polls, leaves it longer than the
-/// index, so the length alone looks like ordinary growth.
-fn growth_probe(file: &File, scanned: u64) -> Vec<u8> {
+/// index, so the length alone looks like ordinary growth.  `None` when the
+/// file cannot be read right now, which says nothing either way.
+fn growth_probe(file: &File, scanned: u64) -> Option<Vec<u8>> {
     const N: u64 = 64;
     let head = scanned.min(N);
     let tail_start = scanned.saturating_sub(N).max(head);
     let mut buf = vec![0u8; (head + (scanned - tail_start)) as usize];
     let (h, t) = buf.split_at_mut(head as usize);
-    let got_h = crate::paged::read_full_at(file, h, 0).unwrap_or(0);
-    let got_t = crate::paged::read_full_at(file, t, tail_start).unwrap_or(0);
+    let got_h = crate::paged::read_full_at(file, h, 0).ok()?;
+    let got_t = crate::paged::read_full_at(file, t, tail_start).ok()?;
     buf.truncate(got_h + got_t);
-    buf
+    Some(buf)
 }
 
 /// The follower / indexer thread.
 fn follower_main(
     inner: Arc<Inner>,
-    path: PathBuf,
+    input: Input,
     opts: SourceOptions,
     tx: Sender<()>,
     rx: Receiver<()>,
-    eof_rx: Option<Receiver<()>>,
 ) {
-    let _watcher = if opts.follow {
+    let (path, spool, eof_rx) = match input {
+        Input::Path(p) => (p, None, None),
+        // The path is only used for real files.
+        Input::Spool(f, done) => (PathBuf::new(), Some(f), Some(done)),
+    };
+    let _watcher = if opts.follow && spool.is_none() {
         start_watcher(&path, tx.clone())
     } else {
         None
     };
-    let mut file = match File::open(&path) {
-        Ok(f) => Arc::new(f),
+    let mut file = match spool.map_or_else(|| File::open(&path).map(Arc::new), Ok) {
+        Ok(f) => f,
         Err(e) => {
             inner.push_notice(Notice::Error(format!("open {}: {e}", path.display())));
             inner.stats.complete.store(true, Ordering::Release);
             return;
         }
     };
-    let mut identity = identity_of_path(&path);
+    let mut identity = match inner.kind {
+        SourceKind::File => identity_of_path(&path),
+        _ => None,
+    };
     // Length of the current `Data` view of the file.
     let mut data_len: u64 = 0;
     // Shared handle + page cache for paged reads; replaced on reset.
@@ -758,6 +792,10 @@ fn follower_main(
     // Bytes of an indexed file that cannot change while it only grows
     // (see `growth_probe`).
     let mut probe: Option<Vec<u8>> = None;
+    // Modification time when the file was last looked at.
+    let mut modified: Option<std::time::SystemTime> = None;
+    // The last read failed, and the user has been told.
+    let mut read_failed = false;
     // When a rename rotation was seen: switch to the new file at this time.
     let mut rotate_at: Option<Instant> = None;
     // An unfinished last line (no `\n` yet) and since when it has not
@@ -815,8 +853,13 @@ fn follower_main(
             }
         }
 
-        let len = match file.metadata() {
-            Ok(m) => m.len(),
+        let (len, touched) = match file.metadata() {
+            Ok(m) => {
+                let now = m.modified().ok();
+                let touched = now != modified;
+                modified = now;
+                (m.len(), touched)
+            }
             Err(e) => {
                 inner.push_notice(Notice::Error(format!("stat: {e}")));
                 inner.stats.complete.store(true, Ordering::Release);
@@ -826,13 +869,14 @@ fn follower_main(
         inner.stats.total_bytes.store(len, Ordering::Release);
         let scanned = inner.state.read().index.scanned();
 
-        // Truncated, or truncated and written past the old length within
-        // one poll (only the probe can tell that from plain growth).
-        let rewritten = len > scanned
+        // Truncated, or truncated and written up to or past the old length
+        // within one poll (only the probe can tell that from plain growth,
+        // or from no change at all).
+        let rewritten = (len > scanned || (len == scanned && touched))
             && inner.kind == SourceKind::File
             && probe
                 .as_ref()
-                .is_some_and(|p| *p != growth_probe(&file, scanned));
+                .is_some_and(|p| growth_probe(&file, scanned).is_some_and(|now| now != *p));
         if len < scanned || rewritten {
             data_len = 0;
             paged = None;
@@ -842,7 +886,9 @@ fn follower_main(
         }
 
         if len > scanned {
-            inner.stats.complete.store(false, Ordering::Release);
+            if !read_failed {
+                inner.stats.complete.store(false, Ordering::Release);
+            }
             if len > data_len {
                 let data = if inner.mmap {
                     match map_file(&file, len) {
@@ -867,6 +913,7 @@ fn follower_main(
             let data = inner.state.read().data.clone();
             let mut from = scanned as usize;
             let to = data_len as usize;
+            let mut read_error = None;
             while from < to {
                 if inner.stop.load(Ordering::Acquire) {
                     return;
@@ -876,7 +923,14 @@ fn follower_main(
                     (Some(slice), _) => scan_offsets(&slice[from..end], from as u64),
                     (None, Data::Paged(p)) => {
                         scan_buf.resize(end - from, 0);
-                        let got = p.read_into(from as u64, &mut scan_buf).unwrap_or(0);
+                        let got = match p.read_into(from as u64, &mut scan_buf) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                read_error = Some(e);
+                                break;
+                            }
+                        };
+                        read_failed = false;
                         if got == 0 {
                             // The file shrank under us; the next poll
                             // detects the truncation and re-indexes.
@@ -915,7 +969,24 @@ fn follower_main(
                 scan_buf = Vec::new();
             }
             if inner.kind == SourceKind::File {
-                probe = Some(growth_probe(&file, inner.state.read().index.scanned()));
+                probe = growth_probe(&file, inner.state.read().index.scanned());
+            }
+            if let Some(e) = read_error {
+                // The part that can't be read is not coming: nobody should
+                // wait for it.  Another program may only have the file
+                // locked for now, so a followed file is tried again.
+                if !read_failed {
+                    read_failed = true;
+                    inner.push_notice(Notice::Error(format!("read: {e}")));
+                }
+                inner.stats.complete.store(true, Ordering::Release);
+                inner.wake();
+                if !opts.follow || finite {
+                    inner.stats.eof.store(finite, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(opts.poll_interval);
+                continue;
             }
             inner.wake();
             continue;
@@ -1163,5 +1234,93 @@ mod tests {
         assert_eq!(src.line_count(), 0);
         assert!(src.read().line(0).is_none());
         src.stop();
+    }
+
+    /// Another program can hold a lock that makes reads fail (common on
+    /// Windows). hem must say so instead of waiting forever.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_error_is_reported_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.log");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.lock().unwrap();
+        let once = SourceOptions {
+            follow: false,
+            poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let src = Source::open(&path, once.clone()).unwrap();
+        wait_for(&src, |s| s.is_complete());
+        let notices = src.take_notices();
+        assert!(
+            matches!(notices.as_slice(), [Notice::Error(_)]),
+            "{notices:?}"
+        );
+        // When following, the file is read once the lock is gone.
+        let follow = SourceOptions {
+            follow: true,
+            ..once
+        };
+        let src = Source::open(&path, follow).unwrap();
+        wait_for(&src, |s| s.is_complete());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(src.take_notices().len(), 1, "reported once, not per poll");
+        holder.unlock().unwrap();
+        wait_for(&src, |s| s.is_complete() && s.line_count() == 2);
+        src.stop();
+    }
+
+    #[test]
+    fn a_rewrite_of_the_same_length_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.log");
+        std::fs::write(&path, "state: starting\n").unwrap();
+        let opts = SourceOptions {
+            poll_interval: Duration::from_millis(30),
+            ..Default::default()
+        };
+        let src = Source::open(&path, opts).unwrap();
+        wait_for(&src, |s| s.is_complete() && s.line_count() == 1);
+        let gen0 = src.generation();
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(&path, "state: finished\n").unwrap();
+        src.poke();
+        wait_for(&src, |s| s.generation() != gen0 && s.line_count() == 1);
+        assert_eq!(src.read().line(0).as_deref(), Some(&b"state: finished"[..]));
+        assert!(src.take_notices().contains(&Notice::Truncated));
+        src.stop();
+    }
+
+    #[test]
+    fn dropping_the_last_handle_stops_the_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.log");
+        std::fs::write(&path, "x\n").unwrap();
+        let src = Source::open(&path, SourceOptions::default()).unwrap();
+        wait_for(&src, |s| s.is_complete());
+        let alive = Arc::new(());
+        let held = Arc::clone(&alive);
+        src.add_waker(Arc::new(move || {
+            let _ = &held;
+        }));
+        let second = src.clone();
+        drop(src);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(Arc::strong_count(&alive), 2, "a clone keeps it running");
+        drop(second);
+        let start = Instant::now();
+        while Arc::strong_count(&alive) > 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the follower thread is still running"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

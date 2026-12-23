@@ -134,6 +134,8 @@ pub struct Tab {
     /// has no row to anchor on, so the next rebuild falls back to this.
     parked_anchor: Option<(SourceId, u64)>,
     pub view_gen: u32,
+    /// Generation of each source when pins were last checked against it.
+    source_gens: Vec<u32>,
     /// Field-column layout; `None` until computed for the current view.
     pub col_layout: Option<ColumnLayout>,
     col_sampled_len: usize,
@@ -189,6 +191,8 @@ const MESSAGE_KEYS: [&str; 5] = ["msg", "message", "@message", "event", "log"];
 /// Keys placed first, in this order of preference.
 const TIME_KEYS: [&str; 5] = ["time", "ts", "timestamp", "@timestamp", "datetime"];
 const LEVEL_KEYS: [&str; 5] = ["level", "lvl", "severity", "loglevel", "log.level"];
+/// How far above a collapsed run to look for the level its lines inherit.
+const INHERIT_LOOKBACK: usize = 4096;
 /// Rows scanned per tick when locating pins in a merged view.
 const PIN_SCAN_BUDGET: usize = 2_000_000;
 
@@ -218,8 +222,10 @@ impl Tab {
             },
         );
         let view_gen = view.generation();
+        let source_gens = base.sources().iter().map(|s| s.generation()).collect();
         Tab {
             name,
+            source_gens,
             base,
             view,
             filter,
@@ -284,6 +290,20 @@ impl Tab {
         };
         self.invalidate_pins();
         pinned
+    }
+
+    /// Drop the pins of sources that started over (truncated, rotated or
+    /// rewritten): those line numbers now belong to other lines.  Returns
+    /// how many were dropped.
+    fn drop_stale_pins(&mut self) -> usize {
+        let gens: Vec<u32> = self.base.sources().iter().map(|s| s.generation()).collect();
+        let before = self.pins.len();
+        let old = &self.source_gens;
+        self.pins
+            .retain(|&(src, _)| gens.get(src as usize) == old.get(src as usize));
+        self.source_gens = gens;
+        self.invalidate_pins();
+        before - self.pins.len()
     }
 
     /// Forget where pins are; they are located again on the next tick.
@@ -546,7 +566,23 @@ impl Tab {
                 .line(row.line() as usize)
                 .map(|l| l.into_owned())
                 .unwrap_or_default();
-            let key = repeat_key(&rep, parse_line(&rep, fmt, year).level);
+            let own = parse_line(&rep, fmt, year);
+            let key = repeat_key(&rep, own.level);
+            // The filter sees each line with the level and time it inherits
+            // (see `hem_core::view`), so follow those along from the row on.
+            let (mut level, mut ts) = (own.level, own.ts);
+            let f = &self.filter;
+            if f.min_level.is_some() || f.since.is_some() || f.until.is_some() {
+                for i in (0..row.line() as usize).rev().take(INHERIT_LOOKBACK) {
+                    if level.is_some() && ts.is_some() {
+                        break;
+                    }
+                    let Some(line) = g.line(i) else { break };
+                    let m = parse_line(&line, fmt, year);
+                    level = level.or(m.level);
+                    ts = ts.or(m.ts);
+                }
+            }
             let mut l = row.line() as usize + 1;
             let mut scanned = 0usize;
             let n = g.line_count();
@@ -554,7 +590,10 @@ impl Tab {
                 if let Some(line) = g.line(l) {
                     let line: &[u8] = &line;
                     let meta = parse_line(line, fmt, year);
-                    if self.filter.matches(line, &meta, fmt) {
+                    level = meta.level.or(level);
+                    ts = meta.ts.or(ts);
+                    let effective = LineMeta { level, ts, ..meta };
+                    if self.filter.matches(line, &effective, fmt) {
                         if repeat_key(line, meta.level) == key {
                             out.push(Row::new(l as u64, row.source(), 1));
                         } else if !self.base.is_merged() {
@@ -1123,6 +1162,7 @@ impl App {
             self.push_notice(m, w);
         }
         // View generation changes (rotation) reset positions.
+        let mut unpinned = Vec::new();
         for t in &mut self.tabs {
             let g = t.view.generation();
             if g != t.view_gen {
@@ -1133,7 +1173,10 @@ impl App {
                 t.expanded.clear();
                 t.member_cache.clear();
                 t.meta.clear();
-                t.invalidate_pins();
+                match t.drop_stale_pins() {
+                    0 => {}
+                    n => unpinned.push(format!("{}: {n} pin(s) removed with the old file", t.name)),
+                }
                 t.col_layout = None;
             }
             // Pending anchor after a view rebuild.
@@ -1169,6 +1212,9 @@ impl App {
             if n != t.last_len {
                 t.last_len = n;
             }
+        }
+        for m in unpinned {
+            self.notice_warn(m);
         }
         if self.tab_mut().resolve_pins() {
             self.mark_dirty();
@@ -1301,6 +1347,9 @@ impl App {
             }
             if let Some(c) = &t.clusters {
                 c.cancel();
+            }
+            if let Base::Merged(m) = &t.base {
+                m.cancel();
             }
             // Tabs after the closed one moved down by one: keep pointing
             // at the same tab.
@@ -2208,18 +2257,33 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, s: &str) {
-        if let Some(m) = self.modal.as_mut() {
-            match m {
-                Modal::Prompt { input, .. } | Modal::Palette { input, .. } => input.insert_str(s),
-                Modal::FilterEditor(st) => {
-                    if let Some(i) = st.input_mut() {
-                        i.insert_str(s);
-                    }
-                }
-                _ => {}
+        // Like typing it: a changed query starts over at its first match.
+        match self.modal.as_mut() {
+            Some(Modal::Prompt { input, .. }) => input.insert_str(s),
+            Some(Modal::Palette { input, selected })
+            | Some(Modal::Sources {
+                filter: input,
+                selected,
+            }) => {
+                input.insert_str(s);
+                *selected = 0;
             }
-            self.mark_dirty();
+            Some(Modal::FilterEditor(st)) => {
+                if let Some(i) = st.input_mut() {
+                    i.insert_str(s);
+                }
+            }
+            Some(_) => {}
+            None => {
+                let on = self.templates_mode;
+                let t = &mut self.tab_mut().templates;
+                if on && t.filtering {
+                    t.filter.insert_str(s);
+                    t.selected = 0;
+                }
+            }
         }
+        self.mark_dirty();
     }
 
     pub fn handle_key(&mut self, ev: KeyEvent) {
@@ -2915,12 +2979,8 @@ impl App {
             return;
         }
         let (key, _) = hist.cell_range(cell, cells);
-        if hist.is_time() {
-            self.jump_to_timestamp(key);
-        } else {
-            let n = t.len();
-            self.center_on((key.max(0) as usize).min(n.saturating_sub(1)));
-        }
+        let row = t.view.row_for_key(key);
+        self.center_on(row);
     }
 
     fn modal_item_click(&mut self, i: usize) {

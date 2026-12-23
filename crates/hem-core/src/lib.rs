@@ -1,7 +1,7 @@
 //! hem-core: the terminal-independent engine behind `hem`.
 //!
-//! Everything here is usable without a terminal: memory-mapped sources,
-//! background line indexing, follow mode, lazy line parsing, search and
+//! Everything here is usable without a terminal: file, stdin and gzip
+//! sources, background line indexing, follow mode, lazy line parsing, search and
 //! filters, repeat collapsing, template clustering, timelines and
 //! multi-source merging.
 

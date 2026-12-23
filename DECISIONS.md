@@ -22,11 +22,15 @@ needed. Items marked **review** deserve a look from the owner.
   source: shared for in-memory data (zero copy), or an owned copy for paged
   files. Consecutive lines are read with one call; scattered filtered rows
   go through the page cache. Source locks are released before any file I/O.
-- **One `Source` abstraction for files, stdin and gzip.** stdin and `.gz`
-  inputs are streamed into a temp file which is then read (paged) and
-  followed exactly like a growing file. This keeps a single indexing path
-  and lets the UI show lines while decompression / piping is still running.
-  Temp files live in the platform temp dir and are deleted on exit.
+- **One `Source` abstraction for files, stdin, pipes and gzip.** stdin,
+  `.gz` inputs and pipes given by path (`hem <(command)`) are streamed into
+  a temp file which is then read (paged) and followed exactly like a growing
+  file. This keeps a single indexing path and lets the UI show lines while
+  decompression / piping is still running. The temp file lives in the
+  platform temp dir but has no name: the OS removes it when hem's last
+  handle closes. A named one was left behind, at full decompressed size,
+  whenever hem ended before the input did (`hem big.log.gz | head`, a quit
+  while loading, a kill).
 - **Line index = `Vec<u64>` of line starts.** Exactly 8 bytes per line
   (the budget in §8). After every `\n` at byte `p` we push `p + 1`, so a
   file that ends with a newline has one extra sentinel offset; `line_count`
@@ -63,6 +67,19 @@ needed. Items marked **review** deserve a look from the owner.
   length, then saw the producer complete, marked itself done with the
   rows appended in between unprocessed. Merges of five or more files hit
   this and stopped after one 32 768-row chunk.
+- **The timeline axis is chosen by the builder, from the first lines it
+  gets,** and again after a rotation. Views are started right after a file
+  is opened, usually before a line is indexed, and choosing then left logs
+  that do have timestamps on a line-position axis. The range runs from the
+  earliest to the latest timestamp near the start and end of every source,
+  read with the source's own format (epoch values in JSON fields count).
+- **"Next error" skips by chunk.** The builder records which levels occur in
+  each stretch of ~32 k view rows; the jump reads only stretches that have
+  what it looks for, because it runs on the UI thread.
+- **A read error ends the wait, not the source.** When part of a file can't
+  be read (on Windows, a byte range another program has locked), hem reports
+  it and marks the source complete, so nothing waits forever. A followed
+  file is tried again on every poll.
 - **Level inheritance.** A line without a level (stack-trace frame,
   wrapped message) inherits the level and timestamp of the previous line
   for filtering, so `--level error` keeps the trace under an `ERROR` line.
@@ -78,7 +95,11 @@ needed. Items marked **review** deserve a look from the owner.
   timestamps to be mutually consistent for ordering, bucketing and
   `--since/--until`; the original text is what gets displayed (unless the
   timestamp display setting is changed). Year-less syslog timestamps use the
-  current year.
+  current year, or the year before when that would put the line more than a
+  day in the future: in January, `Dec 31` was last year.
+- **Smart case looks at letters, not escapes.** `timeout\W` is all
+  lower-case; the `W` names a character class. Group names and flags do not
+  count either.
 - **A bare number is an epoch timestamp only at the start of a line**
   (leading brackets and spaces allowed). Further in, a 10 or 13 digit
   number is far more often a byte count or an id: `allocated 1073741824
@@ -175,7 +196,9 @@ needed. Items marked **review** deserve a look from the owner.
   to five, then "N more"), marked on the minimap, and reachable with `]` /
   `[`. Pins are stored as `(source, line)`, so they survive filter changes;
   a pin the filters hide stays in the strip, dimmed and marked "filtered
-  out". Positions in the view are resolved on each tick: a binary search
+  out". When a file is truncated, rotated or rewritten, its pins are removed
+  with a notice, since those line numbers now belong to other lines.
+  Positions in the view are resolved on each tick: a binary search
   for single-source views, an incremental scan (2 M rows per tick) for
   merged ones, whose rows are ordered by time rather than line.
 - **Field columns are sampled once per view**, from ~200 rows at the
@@ -266,7 +289,10 @@ needed. Items marked **review** deserve a look from the owner.
 - `--format` accepts the built-in names and any `[formats.<name>]` from the
   config.
 - `hem templates` prints a table (or `--json` lines) and uses the same
-  sampling cap as the TUI.
+  sampling cap as the TUI. After a read error it prints what it could read,
+  reports the error on stderr and exits 1, like plain mode.
+- Output is flushed whenever hem has to wait for more input, so
+  `kubectl logs -f ... | hem --plain` prints lines as they arrive.
 - A broken pipe (`| head`) exits 0 silently.
 
 ## Releases
@@ -305,7 +331,8 @@ needed. Items marked **review** deserve a look from the owner.
   written just before the rename are not lost. A file truncated and
   refilled past its old length between two polls looks like growth, so the
   follower also compares the first and last 64 indexed bytes before
-  reading on.
+  reading on, and when a file of unchanged length has a new modification
+  time.
 - **With `--mmap` the old limits return:** Windows refuses to truncate a
   file while hem maps it ("user-mapped section open"), and on Unix a
   truncation can fault the mapping (SIGBUS) before the next poll.

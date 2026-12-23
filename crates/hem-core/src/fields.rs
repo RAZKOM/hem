@@ -286,6 +286,19 @@ pub fn logfmt_get<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
     None
 }
 
+/// Position of the `"` that closes a quoted value whose text starts at
+/// `from`.  Apache writes a quote inside the value as `\"`.
+pub(crate) fn quote_end(line: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    loop {
+        match *line.get(i)? {
+            b'"' => return Some(i),
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+}
+
 /// nginx / Apache combined log format.
 pub fn nginx_fields(line: &[u8]) -> Vec<Field> {
     let s = String::from_utf8_lossy(line);
@@ -307,7 +320,11 @@ pub fn nginx_fields(line: &[u8]) -> Vec<Field> {
         if !t.starts_with(open) {
             return None;
         }
-        let end = t[1..].find(close)? + 1;
+        let end = if close == '"' {
+            quote_end(t.as_bytes(), 1).or_else(|| t[1..].find(close).map(|p| p + 1))?
+        } else {
+            t[1..].find(close)? + 1
+        };
         let w = &t[1..end];
         *rest = &t[end + 1..];
         Some(w.to_string())
@@ -352,7 +369,53 @@ pub fn nginx_fields(line: &[u8]) -> Vec<Field> {
     out
 }
 
-/// RFC 3164-ish syslog: `Oct 13 10:02:11 host app[pid]: message`.
+/// RFC 5424 syslog after its `<PRI>1 `:
+/// `time host app procid msgid [structured data] message`, where `-` stands
+/// for a value that was not given.
+fn syslog_5424_fields(mut rest: &str, out: &mut Vec<Field>) {
+    for key in ["time", "host", "app", "pid", "msgid"] {
+        let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        if !word.is_empty() && word != "-" {
+            out.push((key.into(), word.to_string()));
+        }
+        rest = tail;
+    }
+    // Structured data: `-`, or `[id key="value" ...]` elements in a row.
+    if let Some(tail) = rest.strip_prefix('-') {
+        rest = tail;
+    } else {
+        let b = rest.as_bytes();
+        let mut end = 0;
+        while b.get(end) == Some(&b'[') {
+            let mut i = end + 1;
+            let close = loop {
+                match b.get(i) {
+                    None => break None,
+                    Some(b']') => break Some(i),
+                    Some(b'"') => match quote_end(b, i + 1) {
+                        Some(q) => i = q + 1,
+                        None => break None,
+                    },
+                    Some(_) => i += 1,
+                }
+            };
+            // Cut off in the middle: all of it is structured data.
+            end = close.map_or(b.len(), |c| c + 1);
+        }
+        if end > 0 {
+            out.push(("sd".into(), rest[..end].to_string()));
+            rest = &rest[end..];
+        }
+    }
+    // The message may start with a byte order mark.
+    let msg = rest.trim_start().trim_start_matches('\u{feff}');
+    if !msg.is_empty() {
+        out.push(("msg".into(), msg.to_string()));
+    }
+}
+
+/// Syslog, RFC 3164 (`Oct 13 10:02:11 host app[pid]: message`) or, when a
+/// version number follows the priority, RFC 5424.
 pub fn syslog_fields(line: &[u8]) -> Vec<Field> {
     let s = String::from_utf8_lossy(line);
     let mut out = Vec::new();
@@ -361,6 +424,10 @@ pub fn syslog_fields(line: &[u8]) -> Vec<Field> {
         if let Some(end) = rest.find('>') {
             out.push(("pri".into(), rest[1..end].to_string()));
             rest = &rest[end + 1..];
+            if let Some(tail) = rest.strip_prefix("1 ") {
+                syslog_5424_fields(tail, &mut out);
+                return out;
+            }
         }
     }
     // Timestamp: "Mon DD HH:MM:SS" = 15 chars, or an ISO timestamp word.
@@ -476,5 +543,49 @@ mod tests {
             let _ = get(&junk, fmt, "x");
             let _ = extract(b"", fmt);
         }
+    }
+
+    #[test]
+    fn syslog_rfc5424_parts() {
+        let f = syslog_fields(
+            br#"<165>1 2026-10-13T22:14:15.003Z web01 evntslog 8710 ID47 [ex@32473 iut="3" t="a \"b\] c"][x y="1"] An application event"#,
+        );
+        let get = |k: &str| f.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("pri"), Some("165"));
+        assert_eq!(get("time"), Some("2026-10-13T22:14:15.003Z"));
+        assert_eq!(get("host"), Some("web01"));
+        assert_eq!(get("app"), Some("evntslog"));
+        assert_eq!(get("pid"), Some("8710"));
+        assert_eq!(get("msgid"), Some("ID47"));
+        assert_eq!(get("msg"), Some("An application event"));
+        // `-` means "not given".
+        let f = syslog_fields(b"<34>1 - web01 su - - - 'su root' failed on /dev/pts/8");
+        let get = |k: &str| f.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("time"), None);
+        assert_eq!(get("host"), Some("web01"));
+        assert_eq!(get("app"), Some("su"));
+        assert_eq!(get("pid"), None);
+        assert_eq!(get("msg"), Some("'su root' failed on /dev/pts/8"));
+        // Cut short anywhere, it must not panic.
+        let l = br#"<165>1 2026-10-13T22:14:15.003Z web01 app 1 ID [a b="c"] m"#;
+        for n in 0..l.len() {
+            let _ = syslog_fields(&l[..n]);
+        }
+        // RFC 3164 with a priority is still read the old way.
+        let f = syslog_fields(b"<34>Oct 11 22:14:15 web01 su: 'su root' failed");
+        let get = |k: &str| f.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+        assert_eq!((get("host"), get("app")), (Some("web01"), Some("su")));
+    }
+
+    #[test]
+    fn escaped_quotes_in_access_logs() {
+        let l = br#"1.2.3.4 - - [13/Oct/2026:13:55:36 +0000] "GET /?q=\"a b\" HTTP/1.1" 503 12 "-" "My \"UA\"""#;
+        let f = nginx_fields(l);
+        let get = |k: &str| f.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("status"), Some("503"));
+        assert_eq!(get("bytes"), Some("12"));
+        assert_eq!(get("user_agent"), Some(r#"My \"UA\""#));
+        let m = crate::parse::parse_line(l, Format::Nginx, 2026);
+        assert_eq!(m.level, Some(crate::Level::Error));
     }
 }

@@ -29,7 +29,9 @@ use crate::timestamp;
 
 /// Rows processed per work unit.
 pub const CHUNK_ROWS: usize = 32 * 1024;
-/// How far back to look for an inheritable level / timestamp.
+/// How many rows to read around one row to find a timestamp for it: a few
+/// first, and more when they are all stack frames.
+const ROW_LOOKUP: [usize; 3] = [8, 256, 8192];
 /// How far back (in base rows) a chunk looks for the level / timestamp a
 /// line without its own inherits: a short look first, then a longer one.
 /// When neither finds it, the builder still knows the right value from the
@@ -358,35 +360,41 @@ impl Base {
         g.line(row.line() as usize).map(|l| l.into_owned())
     }
 
-    /// Scan the last bytes of the (first) source for a timestamp, used to
-    /// size the timeline before indexing completes.
-    fn last_timestamp_hint(&self, default_year: i64) -> Option<i64> {
-        let src = self.sources().into_iter().last()?;
-        let data = src.read().data_arc();
-        let len = data.len();
-        let tail = data.read(len.saturating_sub(64 * 1024), len);
-        let mut best = None;
-        for line in tail.split(|&b| b == b'\n').rev().take(200) {
-            if let Some(ts) = timestamp::find(line, default_year) {
-                best = Some(ts.ms);
-                break;
-            }
+    /// The time range the sources seem to cover, from the first timestamp
+    /// near the start and the last one near the end of each.  Used to size
+    /// the timeline before every line has been read; `None` when no source
+    /// starts with timestamps.
+    fn time_range_hint(&self, default_year: i64) -> Option<(i64, i64)> {
+        let sources = self.sources();
+        // With hundreds of files, a little of each is enough.
+        let tail_len = if sources.len() > 64 { 8 } else { 64 } * 1024;
+        let mut range: Option<(i64, i64)> = None;
+        for src in sources {
+            // Read the way the builder will read it: `"time":1791885731204`
+            // is a timestamp by its key only, and a custom format may bring
+            // a pattern of its own.
+            let fmt = src.format();
+            let ts_of = |line: &[u8]| parse_line(line, fmt, default_year).ts;
+            let data = src.read().data_arc();
+            let one = Base::Single(src);
+            let first = [(0, 8), (8, 200)].into_iter().find_map(|(a, b)| {
+                let chunk = one.chunk(a, b);
+                (0..chunk.len()).find_map(|k| ts_of(chunk.line(k)))
+            });
+            let Some(first) = first else { continue };
+            let len = data.len();
+            let tail = data.read(len.saturating_sub(tail_len), len);
+            let last = tail
+                .split(|&b| b == b'\n')
+                .rev()
+                .take(200)
+                .find_map(ts_of)
+                .unwrap_or(first);
+            // Some logs are written newest first.
+            let (lo, hi) = (first.min(last), first.max(last));
+            range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
         }
-        best
-    }
-
-    fn first_timestamp_hint(&self, default_year: i64) -> Option<i64> {
-        for src in self.sources() {
-            let g = src.read();
-            for i in 0..g.line_count().min(200) {
-                if let Some(l) = g.line(i) {
-                    if let Some(ts) = timestamp::find(&l, default_year) {
-                        return Some(ts.ms);
-                    }
-                }
-            }
-        }
-        None
+        range
     }
 }
 
@@ -407,6 +415,16 @@ pub struct ViewStats {
     pub ts_max: Option<i64>,
 }
 
+/// Which levels occur in a stretch of view rows.  Lets
+/// [`View::find_level`] pass over the stretches that have nothing for it.
+#[derive(Debug, Clone, Copy)]
+struct LevelSpan {
+    /// One past its last row; it starts where the span before it ends.
+    end: usize,
+    /// Bit `Level::index()` is set for every level seen.
+    mask: u8,
+}
+
 struct Inner {
     base: Base,
     spec: ViewSpec,
@@ -414,6 +432,7 @@ struct Inner {
     rows: RwLock<Vec<Row>>,
     hist: RwLock<Histogram>,
     stats: RwLock<ViewStats>,
+    levels: RwLock<Vec<LevelSpan>>,
     consumed: AtomicU64,
     complete: AtomicBool,
     finished: AtomicBool,
@@ -459,15 +478,16 @@ impl View {
     pub fn deferred(base: Base, spec: ViewSpec) -> View {
         let identity = spec.filter.is_empty() && !spec.collapse && !base.is_merged();
         let default_year = timestamp::current_year();
-        let hist = initial_histogram(&base, default_year);
         let inner = Arc::new(Inner {
             generation: AtomicU32::new(base.generation()),
             base,
             spec,
             identity,
             rows: RwLock::new(Vec::new()),
-            hist: RwLock::new(hist),
+            // The builder picks the axis when it has seen some lines.
+            hist: RwLock::new(Histogram::new_position(0)),
             stats: RwLock::new(ViewStats::default()),
+            levels: RwLock::new(Vec::new()),
             consumed: AtomicU64::new(0),
             complete: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -484,9 +504,6 @@ impl View {
         if self.0.started.swap(true, Ordering::AcqRel) {
             return;
         }
-        // The base has probably been indexed meanwhile: size the timeline
-        // from what is known now.
-        *self.0.hist.write() = initial_histogram(&self.0.base, self.0.default_year);
         let (v, v2) = (self.clone(), self.clone());
         let _ = crate::crash::spawn(
             "hem-view",
@@ -583,6 +600,73 @@ impl View {
             .unwrap_or(rows.len().saturating_sub(1))
     }
 
+    /// The timestamp of row `i`: its own, or that of the nearest row above
+    /// it that has one (a stack frame happened when its error did).
+    pub fn row_timestamp(&self, i: usize) -> Option<i64> {
+        let mut end = i + 1;
+        for back in ROW_LOOKUP {
+            let start = (i + 1).saturating_sub(back);
+            let chunk = self.chunk(start, end);
+            let found = (0..chunk.len())
+                .rev()
+                .find_map(|k| self.own_timestamp(&chunk, k));
+            if found.is_some() || start == 0 {
+                return found;
+            }
+            end = start;
+        }
+        None
+    }
+
+    /// The timestamp of the first row at or below `i` that has one.
+    fn next_timestamp(&self, i: usize) -> Option<i64> {
+        let mut start = i;
+        for ahead in ROW_LOOKUP {
+            let chunk = self.chunk(start, i + ahead);
+            let found = (0..chunk.len()).find_map(|k| self.own_timestamp(&chunk, k));
+            if found.is_some() || chunk.len() < i + ahead - start {
+                return found;
+            }
+            start = i + ahead;
+        }
+        None
+    }
+
+    fn own_timestamp(&self, chunk: &Chunk, k: usize) -> Option<i64> {
+        let fmt = self.format_for(chunk.row(k).source());
+        parse_line(chunk.line(k), fmt, self.0.default_year).ts
+    }
+
+    /// Where row `i` is on the axis of [`View::histogram`]: its timestamp,
+    /// or its place among the lines of the base.
+    pub fn timeline_key(&self, i: usize) -> Option<i64> {
+        if self.0.hist.read().is_time() {
+            return self.row_timestamp(i);
+        }
+        if !self.0.base.is_merged() {
+            return self.row(i).map(|r| r.line() as i64);
+        }
+        // Merged rows do not know their place in the merge; going by the
+        // share of the view above them is close enough.
+        let (n, all) = (self.len() as u64, self.0.base.len() as u64);
+        (i as u64 * all).checked_div(n).map(|k| k as i64)
+    }
+
+    /// The first row at or after a key of the [`View::histogram`] axis (see
+    /// [`View::timeline_key`]).
+    pub fn row_for_key(&self, key: i64) -> usize {
+        if self.0.hist.read().is_time() {
+            return self.row_for_timestamp(key);
+        }
+        let key = key.max(0) as u64;
+        if !self.0.base.is_merged() {
+            return self.row_for_line(0, key);
+        }
+        let (n, all) = (self.len() as u64, self.0.base.len() as u64);
+        let row = (key * n).checked_div(all).unwrap_or(0);
+        row.min(n.saturating_sub(1)) as usize
+    }
+
     /// Find the first row whose (inherited) timestamp is `>= ts`, assuming
     /// rows are roughly chronological.
     pub fn row_for_timestamp(&self, ts: i64) -> usize {
@@ -590,23 +674,12 @@ impl View {
         if n == 0 {
             return 0;
         }
-        let probe = |i: usize| -> Option<i64> {
-            // Look at row i and a few before it for a timestamp.
-            let start = i.saturating_sub(8);
-            let chunk = self.chunk(start, i + 1);
-            for k in (0..chunk.len()).rev() {
-                let fmt = self.format_for(chunk.row(k).source());
-                let m = parse_line(chunk.line(k), fmt, self.0.default_year);
-                if let Some(t) = m.ts {
-                    return Some(t);
-                }
-            }
-            None
-        };
         let (mut lo, mut hi) = (0usize, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match probe(mid) {
+            // Above the first timestamp only the rows below can tell.
+            let at = self.row_timestamp(mid).or_else(|| self.next_timestamp(mid));
+            match at {
                 Some(t) if t < ts => lo = mid + 1,
                 _ => hi = mid,
             }
@@ -683,8 +756,8 @@ impl View {
     }
 
     /// Find the next row at or after `from` (or before, if `!forward`)
-    /// whose level is at least `min`.  Uses the histogram to skip empty
-    /// regions, then scans linearly.
+    /// whose level is at least `min`.  Passes over stretches the builder
+    /// saw no such level in, and reads the lines of the others.
     pub fn find_level(&self, from: usize, min: Level, forward: bool) -> Option<usize> {
         let n = self.len();
         if n == 0 {
@@ -693,7 +766,23 @@ impl View {
         let from = from.min(n - 1);
         let step = 4096;
         let mut pos = from;
+        let spans = self.0.levels.read().clone();
+        let wanted = (min.index()..Level::COUNT).fold(0u8, |m, i| m | 1 << i);
         loop {
+            // Rows past the last span have not been looked at yet.
+            let s = spans.partition_point(|s| s.end <= pos);
+            if let Some(span) = spans.get(s).filter(|span| span.mask & wanted == 0) {
+                if forward {
+                    pos = span.end;
+                    if pos >= n {
+                        return None;
+                    }
+                } else {
+                    let start = if s > 0 { spans[s - 1].end } else { 0 };
+                    pos = start.checked_sub(1)?;
+                }
+                continue;
+            }
             let (a, b) = if forward {
                 (pos, (pos + step).min(n))
             } else {
@@ -734,14 +823,9 @@ impl View {
 }
 
 fn initial_histogram(base: &Base, default_year: i64) -> Histogram {
-    match base.first_timestamp_hint(default_year) {
-        Some(first) => {
-            let last = base
-                .last_timestamp_hint(default_year)
-                .filter(|l| *l > first)
-                .unwrap_or(first + 60_000);
-            Histogram::new_time(first, last)
-        }
+    match base.time_range_hint(default_year) {
+        Some((first, last)) if last > first => Histogram::new_time(first, last),
+        Some((first, _)) => Histogram::new_time(first, first + 60_000),
         None => Histogram::new_position(base.len() as u64),
     }
 }
@@ -1023,12 +1107,13 @@ fn builder_main(view: View) {
         }));
     }
     let threads = crate::par::worker_threads();
-    let mut seen_gen = v.base.generation();
+    // What the view was created for: its file may have been replaced since,
+    // while its tab was waiting to be shown.
+    let mut seen_gen = v.generation.load(Ordering::Acquire);
     let mut consumed: usize = 0;
     // What lines inherit at row `consumed`; carried over between batches.
     let mut carry = Carry::default();
     let mut last_key: Option<u64> = None;
-    let time_axis = v.hist.read().is_time();
     let mut last_wake = Instant::now();
 
     loop {
@@ -1043,6 +1128,7 @@ fn builder_main(view: View) {
             last_key = None;
             v.rows.write().clear();
             v.hist.write().clear();
+            v.levels.write().clear();
             *v.stats.write() = ViewStats::default();
             v.consumed.store(0, Ordering::Release);
             v.generation.store(gen, Ordering::Release);
@@ -1055,6 +1141,13 @@ fn builder_main(view: View) {
         let avail = v.base.len();
         if avail > consumed {
             v.complete.store(false, Ordering::Release);
+            // Pick the axis from the first lines there are: a view is often
+            // started before its source has any, and a rotated file starts
+            // over at another time.
+            if consumed == 0 {
+                *v.hist.write() = initial_histogram(&v.base, v.default_year);
+            }
+            let time_axis = v.hist.read().is_time();
             let start = consumed;
             let n_chunks = (avail - start).div_ceil(CHUNK_ROWS);
             let collapse = v.spec.collapse;
@@ -1102,6 +1195,21 @@ fn builder_main(view: View) {
                             // merged entirely into previous row; key unchanged
                         }
                         rows.extend_from_slice(&incoming);
+                    }
+                    {
+                        let end = if v.identity { b } else { v.rows.read().len() };
+                        let mask = out.marks.iter().fold(0u8, |m, (slot, _)| m | 1 << slot);
+                        let mut levels = v.levels.write();
+                        let n = levels.len();
+                        let start = if n > 1 { levels[n - 2].end } else { 0 };
+                        match levels.last_mut() {
+                            // Following a file adds a few rows at a time.
+                            Some(last) if end - start <= CHUNK_ROWS => {
+                                last.end = end;
+                                last.mask |= mask;
+                            }
+                            _ => levels.push(LevelSpan { end, mask }),
+                        }
                     }
                     {
                         let mut hist = v.hist.write();
@@ -1378,5 +1486,211 @@ mod tests {
         }
         assert_eq!(v.len(), 2);
         v.cancel();
+    }
+
+    fn cells(v: &View, n: usize) -> Vec<u32> {
+        v.histogram()
+            .resample(n)
+            .iter()
+            .map(|c| c.iter().sum())
+            .collect()
+    }
+
+    #[test]
+    fn epoch_times_in_fields_give_a_time_axis() {
+        // pino writes `"time":1791885731204`; a bare number is only a
+        // timestamp by its key, so the axis has to look at the format.
+        let json: String = (0..50)
+            .map(|i| {
+                format!(
+                    "{{\"level\":30,\"time\":{},\"msg\":\"x\"}}\n",
+                    1_791_885_731_204i64 + i * 1000
+                )
+            })
+            .collect();
+        assert!(built(mem(&json), ViewSpec::default()).histogram().is_time());
+        let logfmt: String = (0..50)
+            .map(|i| format!("level=info ts={} msg=x\n", 1_791_885_731 + i))
+            .collect();
+        assert!(built(mem(&logfmt), ViewSpec::default())
+            .histogram()
+            .is_time());
+    }
+
+    #[test]
+    fn the_axis_is_chosen_once_there_are_lines() {
+        // hem starts a view right after opening the file, usually before
+        // the first line has been indexed.
+        let src = Source::from_bytes("t", Vec::new());
+        let v = View::start(Base::Single(src.clone()), ViewSpec::default());
+        std::thread::sleep(Duration::from_millis(50));
+        src.append_bytes(b"2026-10-13 10:00:00 INFO a\n2026-10-13 11:00:00 INFO b\n");
+        let start = Instant::now();
+        while v.stats().lines < 2 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let h = v.histogram();
+        assert!(h.is_time(), "{:?}", h.axis);
+        assert_eq!(h.total, 2);
+    }
+
+    #[test]
+    fn merged_timeline_spans_all_sources() {
+        let day = |d: u32| -> Vec<u8> {
+            (0..24)
+                .map(|h| format!("2026-10-{d:02} {h:02}:00:00 INFO x\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        // Newest file first, as in `hem app.log app.log.1 app.log.2 -m`.
+        let sources = [12, 11, 10]
+            .map(|d| Source::from_bytes(format!("{d}.log"), day(d)))
+            .to_vec();
+        let merged = crate::merge::Merged::start(sources);
+        let v = built(Base::Merged(merged), ViewSpec::default());
+        let c = cells(&v, 6);
+        assert_eq!(c.iter().sum::<u32>(), 72);
+        assert!(c.iter().all(|&n| (8..=16).contains(&n)), "{c:?}");
+    }
+
+    #[test]
+    fn the_axis_starts_over_after_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        let hours = |d: u32| -> String {
+            (0..24)
+                .map(|h| format!("2026-10-{d:02} {h:02}:00:00 INFO a longer line\n"))
+                .collect()
+        };
+        std::fs::write(&path, hours(1)).unwrap();
+        let opts = crate::source::SourceOptions {
+            poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let src = Source::open(&path, opts).unwrap();
+        let v = built(Base::Single(src.clone()), ViewSpec::default());
+        let gen = v.generation();
+        std::fs::write(&path, "").unwrap();
+        src.poke();
+        let start = Instant::now();
+        while v.generation() == gen {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(&path, hours(20)).unwrap();
+        src.poke();
+        while v.stats().lines < 24 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(v.histogram().is_time());
+        // Not everything in the last cell, 19 days after the old start.
+        let c = cells(&v, 4);
+        assert!(c.iter().all(|&n| n > 0), "{c:?}");
+        src.stop();
+    }
+
+    #[test]
+    fn go_to_time_works_inside_a_long_trace() {
+        let mut text = String::new();
+        for m in 0..10 {
+            text.push_str(&format!("2026-10-13 10:{m:02}:00 INFO tick\n"));
+        }
+        for i in 0..1000 {
+            text.push_str(&format!("\tat Frame{i}(X.java:1)\n"));
+        }
+        for m in 10..20 {
+            text.push_str(&format!("2026-10-13 10:{m:02}:00 INFO tick\n"));
+        }
+        let v = built(mem(&text), ViewSpec::default());
+        let at = |m: u32| timestamp::civil_to_ms(2026, 10, 13, 10, m, 0, 0);
+        assert_eq!(v.row_for_timestamp(at(15)), 10 + 1000 + 5);
+        assert_eq!(v.row_for_timestamp(at(4)), 4);
+        // Lines above the first timestamp do not stop the search either.
+        let text = format!("{}{text}", "banner\n".repeat(5000));
+        let v = built(mem(&text), ViewSpec::default());
+        assert_eq!(v.row_for_timestamp(at(15)), 5000 + 10 + 1000 + 5);
+    }
+
+    #[test]
+    fn next_and_previous_error_skip_quiet_stretches() {
+        // Errors in the first, third and last chunk of a big view.
+        let n = CHUNK_ROWS * 5 + 100;
+        let errors = [5, CHUNK_ROWS * 2 + 7, CHUNK_ROWS * 2 + 9, n - 1];
+        let mut text = String::new();
+        for i in 0..n {
+            let level = if errors.contains(&i) { "ERROR" } else { "INFO" };
+            text.push_str(&format!("{level} line {i}\n"));
+        }
+        let collapsed = ViewSpec {
+            collapse: true,
+            ..Default::default()
+        };
+        for spec in [ViewSpec::default(), collapsed] {
+            let v = built(mem(&text), spec);
+            assert!(v.0.levels.read().len() > 1 || !v.is_identity());
+            let mut found = Vec::new();
+            let mut from = 0;
+            while let Some(r) = v.find_level(from, Level::Error, true) {
+                found.push(v.row(r).unwrap().line() as usize);
+                from = r + 1;
+                if from >= v.len() {
+                    break;
+                }
+            }
+            // Two errors with only numbers changed in between still are two
+            // rows: the INFO line between them separates them.
+            assert_eq!(found, errors, "forward");
+            let mut found = Vec::new();
+            let mut from = Some(v.len() - 1);
+            while let Some(r) = from.and_then(|f| v.find_level(f, Level::Error, false)) {
+                found.push(v.row(r).unwrap().line() as usize);
+                from = r.checked_sub(1);
+            }
+            found.reverse();
+            assert_eq!(found, errors, "backward");
+            assert_eq!(v.find_level(0, Level::Fatal, true), None);
+            assert_eq!(v.find_level(v.len() - 1, Level::Fatal, false), None);
+        }
+    }
+
+    #[test]
+    fn errors_that_arrive_later_are_found() {
+        let src = Source::from_bytes("t", b"INFO a\nINFO b\n".to_vec());
+        let v = built(Base::Single(src.clone()), ViewSpec::default());
+        assert_eq!(v.find_level(0, Level::Error, true), None);
+        src.append_bytes(b"ERROR c\n");
+        // Whether or not the builder has got to it yet.
+        assert_eq!(v.find_level(0, Level::Error, true), Some(2));
+        let start = Instant::now();
+        while v.stats().lines < 3 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(v.find_level(0, Level::Error, true), Some(2));
+    }
+
+    #[test]
+    fn timeline_keys_lead_back_to_their_rows() {
+        // No timestamps: the axis is the position in the file, also when
+        // the view shows only some of its lines.
+        let text: String = (0..1000)
+            .map(|i| format!("{} {i}\n", if i >= 900 { "ERROR" } else { "INFO" }))
+            .collect();
+        let v = built(mem(&text), level_spec(Level::Error));
+        assert_eq!(v.len(), 100);
+        assert!(!v.histogram().is_time());
+        assert_eq!(v.timeline_key(0), Some(900));
+        assert_eq!(v.row_for_key(950), 50);
+        assert_eq!(v.row_for_key(100), 0);
+        // With timestamps it is the time, inherited by stack frames.
+        let frames: String = (0..300).map(|i| format!("\tat F{i}\n")).collect();
+        let text = format!("2026-10-13 10:00:00 ERROR a\n{frames}2026-10-13 10:05:00 INFO b\n");
+        let v = built(mem(&text), ViewSpec::default());
+        let at = |m: u32| timestamp::civil_to_ms(2026, 10, 13, 10, m, 0, 0);
+        assert_eq!(v.timeline_key(250), Some(at(0)));
+        assert_eq!(v.timeline_key(301), Some(at(5)));
+        assert_eq!(v.row_for_key(at(5)), 301);
     }
 }

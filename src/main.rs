@@ -184,34 +184,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let (config, config_path) = Config::load(args.config.as_deref())?;
 
     // Format: builtin or custom.
-    let mut format_override: Option<Format> = None;
-    if args.format != "auto" {
-        match args.format.parse::<Format>() {
-            Ok(f) => format_override = Some(f),
-            Err(e) => {
-                if let Some(custom) = config.formats.get(&args.format) {
-                    if let Some(b) = &custom.base {
-                        format_override = Some(b.parse()?);
-                    }
-                    let mk = |r: &Option<String>| -> Result<Option<regex::bytes::Regex>> {
-                        Ok(match r {
-                            Some(r) => Some(
-                                regex::bytes::Regex::new(r)
-                                    .map_err(|e| anyhow!("formats.{}: {e}", args.format))?,
-                            ),
-                            None => None,
-                        })
-                    };
-                    hem_core::parse::set_custom_patterns(Some(hem_core::parse::CustomPatterns {
-                        level: mk(&custom.level_regex)?,
-                        timestamp: mk(&custom.timestamp_regex)?,
-                    }));
-                } else {
-                    return Err(anyhow!("{e}")).context("--format");
-                }
-            }
-        }
-    }
+    let format_override = select_format(&args.format, || Ok(config.clone()))?;
 
     // Filter.
     let mut spec = FilterSpec {
@@ -358,6 +331,34 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     hem_tui::run(run_opts)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Resolve `--format`: a built-in name, `auto` (`None`), or a custom format
+/// from the config, whose patterns are installed process-wide.
+fn select_format(name: &str, config: impl FnOnce() -> Result<Config>) -> Result<Option<Format>> {
+    if name == "auto" {
+        return Ok(None);
+    }
+    let unknown = match name.parse::<Format>() {
+        Ok(f) => return Ok(Some(f)),
+        Err(e) => e,
+    };
+    let config = config()?;
+    let Some(custom) = config.formats.get(name) else {
+        return Err(anyhow!("{unknown}")).context("--format");
+    };
+    let base = custom.base.as_ref().map(|b| b.parse()).transpose()?;
+    let compile = |r: &Option<String>| -> Result<Option<regex::bytes::Regex>> {
+        r.as_ref()
+            .map(|r| regex::bytes::Regex::new(r))
+            .transpose()
+            .map_err(|e| anyhow!("formats.{name}: {e}"))
+    };
+    hem_core::parse::set_custom_patterns(Some(hem_core::parse::CustomPatterns {
+        level: compile(&custom.level_regex)?,
+        timestamp: compile(&custom.timestamp_regex)?,
+    }));
+    Ok(base)
 }
 
 /// Expand glob patterns (shells on Windows do not).  Plain paths pass

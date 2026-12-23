@@ -157,7 +157,7 @@ fn scan_chunk(s: &Inner, a: usize, b: usize) -> Vec<u64> {
         return out;
     }
     let re = &s.matcher.regex;
-    if s.view.is_identity() && chunk.bufs.len() == 1 {
+    if s.view.is_identity() && chunk.bufs.len() == 1 && s.matcher.spans_lines {
         // Fast path: one regex pass over the contiguous byte range.
         let data = chunk.buf(0);
         let start = chunk.spans[0].0 as usize;
@@ -380,5 +380,16 @@ mod tests {
         // later on the same line, or on the next one.
         // ("b\na" spans lines 0 and 1; "b a" is the real match on line 1.)
         assert_eq!(rows_matching("xb\na yb a\n", r"b\s+a"), vec![1]);
+    }
+
+    #[test]
+    fn text_anchors_match_on_every_line() {
+        // `\A` and `\z` are the start and end of the text, and the text is
+        // one line, however many lines a scan covers at once.
+        let text = "ERROR a\nERROR b\nok ERROR\n";
+        assert_eq!(rows_matching(text, r"\AERROR"), vec![0, 1]);
+        assert_eq!(rows_matching(text, r"ERROR\z"), vec![2]);
+        assert_eq!(rows_matching(text, r"(?-m)^error"), vec![0, 1]);
+        assert_eq!(rows_matching(text, r"(?-m:^)error"), vec![0, 1]);
     }
 }

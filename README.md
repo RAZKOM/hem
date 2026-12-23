@@ -46,6 +46,7 @@ hem app.log nginx.log --merge       # one stream, interleaved by timestamp
 hem 'logs/*.log'                    # globs are expanded by hem (quote them)
 cat app.log | hem                   # stdin
 hem app.log.gz                      # transparent gunzip
+hem <(journalctl -b)                # a pipe given as a file (Linux/macOS shells)
 hem app.log -f                      # follow (tail -F), survives rotation
 hem app.log --since 15m --level warn --filter timeout
 hem app.log --level error --plain | wc -l
