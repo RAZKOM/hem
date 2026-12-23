@@ -471,6 +471,9 @@ fn cluster_main(c: Clusters) {
         // "Complete" before length; see `view::builder_main`.
         let base_done = inner.base.is_complete();
         let avail = inner.base.len();
+        if inner.base.generation() != gen {
+            continue;
+        }
         // Decide the stride from the first sizeable estimate of the total.
         if stride == 1 {
             let total_est = match &inner.base {

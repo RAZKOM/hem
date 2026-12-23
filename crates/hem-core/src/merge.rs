@@ -97,6 +97,12 @@ impl Merged {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The generation the sources are at now, which the merge catches up
+    /// with.
+    pub(crate) fn source_generation(&self) -> u32 {
+        combined_generation(&self.sources)
+    }
+
     pub fn is_complete(&self) -> bool {
         self.complete.load(Ordering::Acquire)
     }
@@ -274,6 +280,11 @@ fn merge_main(m: Arc<Merged>) {
                 }
             }
         }
+        if combined_generation(&m.sources) != gen {
+            // A source was reset meanwhile: some of this is its new
+            // content, read as more of the old.
+            continue;
+        }
         if !emitted.is_empty() {
             m.rows.write().extend_from_slice(&emitted);
             m.complete.store(false, Ordering::Release);
@@ -288,6 +299,9 @@ fn merge_main(m: Arc<Merged>) {
         }
 
         let all_drained = m.sources.iter().zip(&cursors).all(|(s, c)| exhausted(s, c));
+        if combined_generation(&m.sources) != gen {
+            continue;
+        }
         if all_drained {
             m.complete.store(true, Ordering::Release);
             m.wake();

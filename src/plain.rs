@@ -241,13 +241,18 @@ impl Stream {
             self.printed_count = 0;
         }
         let n = self.view.len();
+        if !self.view.is_current(gen) {
+            // The file was replaced and the view has yet to notice.  What
+            // it has now is not more of what was printed.
+            return Ok(false);
+        }
         if ctx.collapse && self.printed > 0 && self.printed <= n {
             // Repeats that joined the last printed row after it was printed
             // (follow mode) go out as a row of their own.
             if let Some(row) = self.view.row(self.printed - 1) {
                 if row.count() > self.printed_count {
                     let chunk = self.view.chunk(self.printed - 1, self.printed);
-                    if self.view.generation() != gen || chunk.is_empty() {
+                    if !self.view.is_current(gen) || chunk.is_empty() {
                         return Ok(false);
                     }
                     let extra = row.count() - self.printed_count;
@@ -267,8 +272,9 @@ impl Stream {
         while self.printed < ready {
             let end = (self.printed + 4096).min(ready);
             let chunk = self.view.chunk(self.printed, end);
-            if self.view.generation() != gen {
-                // Rebuilt while reading: these rows may be stale.
+            if !self.view.is_current(gen) {
+                // Replaced while reading: these may be lines of the new
+                // file.
                 return Ok(false);
             }
             if chunk.is_empty() {
@@ -380,4 +386,83 @@ fn flush_ignoring_broken_pipe(out: &mut impl Write) -> io::Result<()> {
             Err(e)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hem_core::source::{Source, SourceOptions};
+    use std::time::Instant;
+
+    fn wait(what: &str, cond: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A view learns that its file was replaced a moment after the file's
+    /// index does.  Stop its thread to make that moment last, and see that
+    /// lines of the new file are not printed as more of the old one.
+    #[test]
+    fn a_replaced_file_is_not_printed_as_growth() {
+        for merge in [false, true] {
+            for unprinted in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("a.log");
+                std::fs::write(&path, "a1\na2\na3\n").unwrap();
+                let opts = SourceOptions {
+                    poll_interval: Duration::from_millis(20),
+                    ..Default::default()
+                };
+                let src = Source::open(&path, opts).unwrap();
+                let merged = merge.then(|| hem_core::merge::Merged::start(vec![src.clone()]));
+                let base = match &merged {
+                    Some(m) => Base::Merged(m.clone()),
+                    None => Base::Single(src.clone()),
+                };
+                let (tx, _rx) = mpsc::channel();
+                let mut stream = Stream::new(base, &Filter::default(), false, &tx);
+                stream.tag_sources = false;
+                let mut ctx = Ctx {
+                    out: Vec::new(),
+                    color: false,
+                    collapse: false,
+                    year: 2026,
+                    headers: false,
+                    last_writer: None,
+                    had_error: false,
+                };
+                wait("the view is built", || {
+                    stream.view.is_complete() && stream.view.len() == 3
+                });
+                if !unprinted {
+                    assert!(stream.pump(0, &mut ctx).unwrap());
+                }
+                let printed = ctx.out.clone();
+
+                if let Some(m) = &merged {
+                    m.cancel();
+                }
+                stream.view.cancel();
+                wait("the view's thread ends", || stream.view.is_finished());
+                let before = src.generation();
+                std::fs::write(&path, "b1\nb2\nb3\nb4\nb5\n").unwrap();
+                src.poke();
+                wait("the new content is indexed", || {
+                    src.generation() != before && src.line_count() == 5 && src.is_complete()
+                });
+
+                let caught_up = stream.pump(0, &mut ctx).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&ctx.out),
+                    String::from_utf8_lossy(&printed),
+                    "merge: {merge}, unprinted: {unprinted}"
+                );
+                assert!(!caught_up, "there is a new file to print");
+                src.stop();
+            }
+        }
+    }
 }

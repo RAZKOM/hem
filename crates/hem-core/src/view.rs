@@ -222,6 +222,15 @@ impl Base {
         }
     }
 
+    /// The generation the sources are at.  For a merge this runs ahead of
+    /// [`Base::generation`] until the merge has noticed a reset.
+    fn source_generation(&self) -> u32 {
+        match self {
+            Base::Single(s) => s.generation(),
+            Base::Merged(m) => m.source_generation(),
+        }
+    }
+
     /// Everything currently on disk has been processed.
     pub fn is_complete(&self) -> bool {
         match self {
@@ -737,6 +746,16 @@ impl View {
         self.0.generation.load(Ordering::Acquire)
     }
 
+    /// Is `generation` still that of the view and of the sources under it?
+    ///
+    /// A source starts over a moment before its views notice.  Until they
+    /// do, a view has the old generation but reads the new content, so
+    /// comparing [`View::generation`] alone is not enough.  Whoever can't
+    /// take back what it did with some rows asks this after reading them.
+    pub fn is_current(&self, generation: u32) -> bool {
+        self.generation() == generation && self.0.base.source_generation() == generation
+    }
+
     pub fn cancel(&self) {
         self.0.cancel.store(true, Ordering::Release);
     }
@@ -1139,6 +1158,11 @@ fn builder_main(view: View) {
         // complete while rows that arrived in between are unprocessed.
         let base_done = v.base.is_complete();
         let avail = v.base.len();
+        if v.base.generation() != gen {
+            // Reset since the check above: these are lines of the new
+            // content, not more of the old.
+            continue;
+        }
         if avail > consumed {
             v.complete.store(false, Ordering::Release);
             // Pick the axis from the first lines there are: a view is often
@@ -1172,6 +1196,10 @@ fn builder_main(view: View) {
                     } else {
                         process_chunk(v, a, b, time_axis, Some(&carry))
                     };
+                    if v.base.generation() != gen {
+                        // Reset while it was read; start over.
+                        return false;
+                    }
                     carry.advance(&out.last_own);
                     if !v.identity {
                         let mut rows = v.rows.write();

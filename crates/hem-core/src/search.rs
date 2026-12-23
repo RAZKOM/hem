@@ -229,6 +229,9 @@ fn search_main(search: Search) {
         let view_done = s.view.is_complete();
         let view_finished = s.view.is_finished();
         let avail = s.view.len();
+        if s.view.generation() != gen {
+            continue;
+        }
         if avail > scanned {
             s.complete.store(false, Ordering::Release);
             let start = scanned;
