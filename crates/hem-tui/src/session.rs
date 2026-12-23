@@ -237,7 +237,9 @@ pub fn save(name: &str, session: &Session) -> Result<PathBuf> {
     }
     let mut s = session.clone();
     s.version = 1;
-    s.saved = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    s.saved = jiff::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let text = toml::to_string(&s).map_err(|e| anyhow!("serialising session: {e}"))?;
     // Write then rename so a crash mid-write keeps the old session.
     let tmp = path.with_extension("toml.tmp");

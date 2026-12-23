@@ -352,8 +352,11 @@ needed. Items marked **review** deserve a look from the owner.
 - `flate2` (miniz_oxide backend): `.gz` support, pure Rust.
 - `notify` 8 with default features off except `macos_fsevent`: filesystem
   events, with a 250 ms polling heartbeat as the fallback.
-- `chrono` (std + clock features only): user-facing time formatting and
-  input parsing; the hot-path timestamp parser is hand written.
+- `jiff` (std and time zone features only): user-facing time formatting,
+  the local date and zone; the hot-path timestamp parser is hand written.
+  It carries its own zone data only on Windows, which has none in a form it
+  can read. It replaced `chrono`, which is no longer maintained
+  (RUSTSEC-2026-0543).
 - `criterion` with default features off: benchmarks only.
 
 ## Known gaps

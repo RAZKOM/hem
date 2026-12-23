@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
+use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
 
 /// A detected timestamp: epoch milliseconds plus the byte span in the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +245,7 @@ fn in_the_future(ms: i64) -> bool {
     if ms <= NOW.load(Ordering::Relaxed) + DAY {
         return false;
     }
-    let now = Utc::now().timestamp_millis();
+    let now = Timestamp::now().as_millisecond();
     NOW.store(now, Ordering::Relaxed);
     ms > now + DAY
 }
@@ -423,19 +423,18 @@ pub fn parse_user(s: &str) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    let now = Utc::now();
+    let now = Timestamp::now().as_millisecond();
     if s.eq_ignore_ascii_case("now") {
-        return Some(now.timestamp_millis());
+        return Some(now);
     }
     if s.eq_ignore_ascii_case("today") {
-        let d = Local::now().date_naive();
-        return Some(civil_to_ms(d.year() as i64, d.month(), d.day(), 0, 0, 0, 0));
+        return Some(today());
     }
     if let Some(ms) = parse_relative(s) {
-        return Some(now.timestamp_millis() - ms);
+        return Some(now - ms);
     }
     let b = s.as_bytes();
-    if let Some(ts) = parse_at(b, 0, now.year() as i64) {
+    if let Some(ts) = parse_at(b, 0, current_year()) {
         if ts.end == b.len() {
             return Some(ts.ms);
         }
@@ -443,11 +442,16 @@ pub fn parse_user(s: &str) -> Option<i64> {
     // Time of day only: today at that time.
     if let Some((tod, end)) = parse_time(b, 0) {
         if end == b.len() {
-            let d = Local::now().date_naive();
-            return Some(civil_to_ms(d.year() as i64, d.month(), d.day(), 0, 0, 0, 0) + tod);
+            return Some(today() + tod);
         }
     }
     None
+}
+
+/// Midnight of the current date.
+fn today() -> i64 {
+    let d = ZonedDateTime::now().date();
+    days_from_civil(d.year() as i64, d.month() as u32, d.day() as u32) * 86_400_000
 }
 
 fn parse_relative(s: &str) -> Option<i64> {
@@ -486,21 +490,15 @@ pub enum TsDisplay {
 
 /// Format epoch milliseconds for display.
 pub fn format_ms(ms: i64, style: TsDisplay, origin: Option<i64>) -> String {
-    let dt: Option<DateTime<Utc>> = DateTime::from_timestamp_millis(ms);
+    let show = |tz: TimeZone, format: &str| {
+        Timestamp::from_millisecond(ms)
+            .map(|t| t.to_zoned_datetime(tz).strftime(format).to_string())
+            .unwrap_or_default()
+    };
     match style {
-        TsDisplay::Original | TsDisplay::Iso => dt
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-            .unwrap_or_default(),
-        TsDisplay::Time => dt
-            .map(|d| d.format("%H:%M:%S%.3f").to_string())
-            .unwrap_or_default(),
-        TsDisplay::Local => dt
-            .map(|d| {
-                d.with_timezone(&Local)
-                    .format("%Y-%m-%d %H:%M:%S%.3f")
-                    .to_string()
-            })
-            .unwrap_or_default(),
+        TsDisplay::Original | TsDisplay::Iso => show(TimeZone::UTC, "%Y-%m-%d %H:%M:%S%.3f"),
+        TsDisplay::Time => show(TimeZone::UTC, "%H:%M:%S%.3f"),
+        TsDisplay::Local => show(TimeZone::system(), "%Y-%m-%d %H:%M:%S%.3f"),
         TsDisplay::Relative => {
             let rel = ms - origin.unwrap_or(ms);
             let sign = if rel < 0 { "-" } else { "+" };
@@ -513,26 +511,22 @@ pub fn format_ms(ms: i64, style: TsDisplay, origin: Option<i64>) -> String {
 /// Human-friendly short form for axis labels: picks a precision suited to
 /// the span being labelled.
 pub fn format_axis(ms: i64, span_ms: i64) -> String {
-    let Some(dt) = DateTime::from_timestamp_millis(ms) else {
+    let Ok(t) = Timestamp::from_millisecond(ms) else {
         return String::new();
     };
-    if span_ms >= 2 * 86_400_000 {
-        dt.format("%m-%d %H:%M").to_string()
+    let format = if span_ms >= 2 * 86_400_000 {
+        "%m-%d %H:%M"
     } else if span_ms >= 60_000 {
-        dt.format("%H:%M:%S").to_string()
+        "%H:%M:%S"
     } else {
-        dt.format("%H:%M:%S%.3f").to_string()
-    }
+        "%H:%M:%S%.3f"
+    };
+    t.strftime(format).to_string()
 }
 
 /// Current year, used for year-less syslog timestamps.
 pub fn current_year() -> i64 {
-    Local::now().year() as i64
-}
-
-/// Convert a `NaiveDateTime` (treated as UTC) to epoch ms.
-pub fn naive_to_ms(n: NaiveDateTime) -> i64 {
-    Utc.from_utc_datetime(&n).timestamp_millis()
+    ZonedDateTime::now().year() as i64
 }
 
 #[cfg(test)]
@@ -697,24 +691,54 @@ mod tests {
     }
 
     #[test]
+    fn formatting_for_display() {
+        let t = civil_to_ms(2026, 3, 7, 4, 5, 6, 70);
+        assert_eq!(
+            format_ms(t, TsDisplay::Iso, None),
+            "2026-03-07 04:05:06.070"
+        );
+        assert_eq!(format_ms(t, TsDisplay::Time, None), "04:05:06.070");
+        assert_eq!(format_ms(t - 70, TsDisplay::Time, None), "04:05:06.000");
+        assert_eq!(
+            format_ms(-1, TsDisplay::Iso, None),
+            "1969-12-31 23:59:59.999"
+        );
+        assert_eq!(
+            format_ms(t, TsDisplay::Relative, Some(t - 1_500)),
+            "+1.500s"
+        );
+        assert_eq!(format_ms(t, TsDisplay::Relative, Some(t + 70)), "-0.070s");
+        // Local time has the same shape, whatever the zone here is.
+        assert_eq!(format_ms(t, TsDisplay::Local, None).len(), 23);
+        // Out of range: nothing, not a panic.
+        assert_eq!(format_ms(i64::MAX, TsDisplay::Iso, None), "");
+        assert_eq!(format_ms(i64::MIN, TsDisplay::Local, None), "");
+        assert_eq!(format_axis(i64::MAX, 0), "");
+        // Precision follows the span of the axis.
+        assert_eq!(format_axis(t, 3 * 86_400_000), "03-07 04:05");
+        assert_eq!(format_axis(t, 3_600_000), "04:05:06");
+        assert_eq!(format_axis(t, 1_000), "04:05:06.070");
+    }
+
+    #[test]
     fn a_date_without_a_year_is_not_in_the_future() {
         // In January, `Dec 31` lines are from last year.
-        let now = Utc::now();
-        let year = now.year() as i64;
-        let line = |d: DateTime<Utc>| d.format("%b %e %H:%M:%S host app: x").to_string();
-        let ahead = now + chrono::Duration::days(40);
-        let got = find(line(ahead).as_bytes(), ahead.year() as i64)
-            .unwrap()
-            .ms;
-        assert!(got < now.timestamp_millis(), "{got}");
-        let back = now - chrono::Duration::days(1);
-        let got = find(line(back).as_bytes(), year).unwrap().ms;
-        assert_eq!(got / 1000, back.timestamp());
+        const HOUR: i64 = 3_600;
+        let now = Timestamp::now().as_second();
+        // What a log says at `sec`, read in the year of that moment.
+        let read = |sec: i64| {
+            let t = Timestamp::from_second(sec).unwrap();
+            let line = t.strftime("%b %e %H:%M:%S host app: x").to_string();
+            let year = t.to_zoned_datetime(TimeZone::UTC).year() as i64;
+            find(line.as_bytes(), year).unwrap().ms / 1000
+        };
+        let ahead = read(now + 40 * 24 * HOUR);
+        assert!(ahead < now, "{ahead}");
+        assert_eq!(read(now - 24 * HOUR), now - 24 * HOUR);
         // Local times read as UTC can be some hours ahead.
-        let near = now + chrono::Duration::hours(12);
-        let got = find(line(near).as_bytes(), near.year() as i64).unwrap().ms;
-        assert_eq!(got / 1000, near.timestamp());
+        assert_eq!(read(now + 12 * HOUR), now + 12 * HOUR);
         // A year in the line always stands.
+        let year = current_year();
         let l = format!("Oct 13 10:02:11 {} ", year + 1);
         assert_eq!(
             find(l.trim_end().as_bytes(), year).map(|t| t.ms),

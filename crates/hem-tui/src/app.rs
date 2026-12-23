@@ -1079,7 +1079,11 @@ impl App {
 
     pub fn log_debug(&mut self, msg: &str) {
         if let Some(f) = self.debug.as_mut() {
-            let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
+            let _ = writeln!(
+                f,
+                "{} {msg}",
+                jiff::ZonedDateTime::now().strftime("%H:%M:%S%.3f")
+            );
         }
     }
 
