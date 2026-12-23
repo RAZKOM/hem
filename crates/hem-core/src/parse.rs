@@ -1,6 +1,7 @@
 //! Lazy per-line metadata: timestamp and level, with a bounded cache.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use parking_lot::{Mutex, RwLock};
@@ -59,12 +60,23 @@ fn custom() -> &'static RwLock<Option<CustomPatterns>> {
     C.get_or_init(|| RwLock::new(None))
 }
 
+/// Are there any?  Asked for every line on every thread, and taking the
+/// lock to find out made the threads wait for each other: also a read lock
+/// is a write to memory they all share.
+static HAS_CUSTOM: AtomicBool = AtomicBool::new(false);
+
 /// Install (or clear) custom patterns process-wide.
 pub fn set_custom_patterns(p: Option<CustomPatterns>) {
-    *custom().write() = p.filter(|p| p.level.is_some() || p.timestamp.is_some());
+    let p = p.filter(|p| p.level.is_some() || p.timestamp.is_some());
+    let mut current = custom().write();
+    HAS_CUSTOM.store(p.is_some(), Ordering::Release);
+    *current = p;
 }
 
 fn apply_custom(line: &[u8], meta: &mut LineMeta, default_year: i64) {
+    if !HAS_CUSTOM.load(Ordering::Acquire) {
+        return;
+    }
     let guard = custom().read();
     let Some(c) = guard.as_ref() else { return };
     if let Some(re) = &c.timestamp {
