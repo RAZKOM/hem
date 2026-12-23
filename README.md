@@ -49,6 +49,7 @@ hem app.log.gz                      # transparent gunzip
 hem <(journalctl -b)                # a pipe given as a file (Linux/macOS shells)
 hem app.log -f                      # follow (tail -F), survives rotation
 hem app.log --since 15m --level warn --filter timeout
+hem app.log --since 15m --tz local  # its times are local and don't say so
 hem app.log --level error --plain | wc -l
 hem templates app.log               # most common line templates, as a table
 hem --resume                        # reopen the last session where you left off
@@ -122,6 +123,9 @@ range, and every field predicate must hold.
   (`2026-10-13T10:30:00Z`, `2026-10-13 10:30`, `13/Oct/2026:10:30:00 +0000`,
   `Oct 13 10:30:00`, epoch seconds/millis), a time of day (`10:30:00`,
   today), or a relative age (`15m`, `2h`, `1d`, `now`, `today`).
+- **Time zone** (`--tz local`, `utc` or `+02:00`): how to read times that
+  do not name a zone, in the log and in what you type. UTC unless you say
+  otherwise, here or as `timezone` in the config.
 - **Field predicates** work on JSON, logfmt, nginx (`remote_addr`, `user`,
   `method`, `path`, `status`, `bytes`, `user_agent`…) and syslog (`host`,
   `app`, `pid`, `msg`) sources:
@@ -162,7 +166,8 @@ To keep a session for longer, give it a name. `hem 'logs/*.log' -m
   state applies to whichever of them it covers. Filter flags and `-f` on
   the command line also win over the saved filters and follow mode.
 - Relative times (`--since 15m`) are saved as the instant they meant, so a
-  session reopened tomorrow shows the same window.
+  session reopened tomorrow shows the same window. The time zone in use is
+  saved too; `--tz` on the command line wins over it.
 - Pins and positions are line numbers. If a file was rotated or rewritten
   since the save (it is shorter, or its first 4 KiB differ), its pins are
   dropped with a notice instead of landing on unrelated lines. Files that
@@ -232,6 +237,7 @@ collapse = true           # collapse repeated lines
 wrap = false
 follow = false
 timestamp = "original"    # original | time | iso | local | relative
+timezone = "utc"          # zone of times that don't name one: local | utc | "+02:00"
 ascii = false             # ASCII box drawing / symbols
 mouse = true
 columns = false           # field columns for JSON/logfmt sources

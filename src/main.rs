@@ -13,6 +13,7 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use hem_core::filter::FilterSpec;
 use hem_core::format::Format;
 use hem_core::source::{Source, SourceOptions};
+use hem_core::zone::{self, Zone};
 use hem_core::Level;
 use hem_tui::config::Config;
 
@@ -26,6 +27,7 @@ use hem_tui::config::Config;
     cat app.log | hem                 read from stdin
     hem app.log --level error --plain | wc -l
     hem app.log --since 15m --filter timeout --follow
+    hem app.log --since 15m --tz local  the log has local times without a zone
     hem templates app.log             print the most common line templates
     hem --resume                      reopen the last session where you left off
     hem 'logs/*.log' -m -s incident   a named session: saved on quit, reopened by name
@@ -82,6 +84,12 @@ struct ViewArgs {
     /// Only lines at or before this time.
     #[arg(long, value_name = "TIME")]
     until: Option<String>,
+
+    /// Time zone of timestamps that do not name one: local, utc, or an
+    /// offset like +02:00 (default from config; utc).  Applies to the log
+    /// and to the times you type.
+    #[arg(long, value_name = "ZONE", allow_hyphen_values = true)]
+    tz: Option<Zone>,
 
     /// Treat --filter / --exclude patterns as literal text.
     #[arg(long)]
@@ -253,6 +261,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         (Some(s), true) if !s.name.is_empty() => Some(s.name.clone()),
         _ => session_name,
     };
+    // Before any source is opened: its lines are parsed from then on.
+    let zone = args
+        .tz
+        .or(saved.as_ref().and_then(|s| s.timezone))
+        .or(config.defaults.timezone);
+    if let Some(z) = zone {
+        zone::set(z)?;
+    }
     let merge = args.merge || saved.as_ref().is_some_and(|s| s.merge);
     // Sources.
     let mut paths = expand_globs(&args.files)?;

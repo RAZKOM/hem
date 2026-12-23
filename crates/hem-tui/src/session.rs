@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use hem_core::filter::{key_of, FilterSpec, TemplateMatch, Token};
 use hem_core::format::Format;
+use hem_core::zone::Zone;
 use serde::{Deserialize, Serialize};
 
 /// The session every quit saves to, reopened by `hem --resume`.
@@ -30,6 +31,10 @@ pub struct Session {
     /// The named session this state belongs to, so `hem --resume` keeps
     /// saving to it.  Empty for unnamed runs.
     pub name: String,
+    /// Zone the timestamps were read in, when one was given: the saved
+    /// times only select the same lines in the same zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<Zone>,
     pub merge: bool,
     /// Key of the active tab.
     pub active: String,
@@ -310,6 +315,7 @@ mod tests {
             version: 1,
             saved: "2026-10-15 10:00:00".into(),
             name: "incident".into(),
+            timezone: Some(Zone::Local),
             merge: true,
             active: MERGED.into(),
             files: vec![FileEntry {

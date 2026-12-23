@@ -929,6 +929,7 @@ impl App {
                 .clone()
                 .filter(|n| n != session::LAST)
                 .unwrap_or_default(),
+            timezone: hem_core::zone::current(),
             ..Default::default()
         };
         let mut seen = HashSet::new();
@@ -967,9 +968,8 @@ impl App {
             };
             let mut spec = t.filter.spec.clone();
             // Relative times ("15m") are saved as the instant they meant.
-            let fmt = |ms: i64| timestamp::format_ms(ms, TsDisplay::Iso, None);
-            spec.since = t.filter.since.map(fmt);
-            spec.until = t.filter.until.map(fmt);
+            spec.since = t.filter.since.map(timestamp::format_instant);
+            spec.until = t.filter.until.map(timestamp::format_instant);
             let cursor = t
                 .pending_anchor
                 .or_else(|| t.view.row(t.cursor).map(|r| (r.source(), r.line())))

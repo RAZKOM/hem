@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use hem_core::filter::FilterSpec;
 use hem_core::timestamp::TsDisplay;
+use hem_core::zone::Zone;
 use serde::{Deserialize, Serialize};
 
 use crate::keymap::KeySpec;
@@ -23,6 +24,10 @@ pub struct Defaults {
     pub follow: bool,
     /// Timestamp display: original, time, iso, local, relative.
     pub timestamp: TsDisplay,
+    /// Zone of timestamps that do not name one: local, utc or an offset
+    /// like +02:00.  UTC when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<Zone>,
     /// Use ASCII box drawing instead of Unicode.
     pub ascii: bool,
     /// Enable mouse support.
@@ -44,6 +49,7 @@ impl Default for Defaults {
             wrap: false,
             follow: false,
             timestamp: TsDisplay::Original,
+            timezone: None,
             ascii: false,
             mouse: true,
             columns: false,
@@ -250,6 +256,22 @@ level_regex = "\\[(\\w+)\\]"
             err.contains("timestamp") || err.contains("unknown variant"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn timezone_is_checked_and_saved_as_written() {
+        let cfg = Config::parse("[defaults]\ntimezone = \"-05:30\"\n").unwrap();
+        assert_eq!(cfg.defaults.timezone, Some(Zone::Fixed(-330)));
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("timezone = \"-05:30\""), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), cfg);
+        let err = Config::parse("[defaults]\ntimezone = \"Mars\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Mars") && err.contains("line 2"), "{err}");
+        // Not written when it was never set.
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!text.contains("timezone"), "{text}");
     }
 
     #[test]

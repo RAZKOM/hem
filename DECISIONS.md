@@ -91,12 +91,23 @@ needed. Items marked **review** deserve a look from the owner.
   which knows the true value from the chunks before, redoes a chunk whose
   guess was wrong. Lookups only happen when the filter or a time-axis
   histogram uses the inherited value.
-- **Timestamps without a zone are treated as UTC.** hem only needs
-  timestamps to be mutually consistent for ordering, bucketing and
-  `--since/--until`; the original text is what gets displayed (unless the
-  timestamp display setting is changed). Year-less syslog timestamps use the
-  current year, or the year before when that would put the line more than a
-  day in the future: in January, `Dec 31` was last year.
+- **Timestamps without a zone are treated as UTC, unless `--tz` (or
+  `timezone` in the config) says otherwise.** hem mostly needs timestamps to
+  be mutually consistent, and the original text is what gets displayed
+  (unless the timestamp display setting is changed). It is not enough when
+  `--since 15m` compares a log with the real clock, or when a log without
+  zones is merged with one that has them. Local time is not the default
+  because servers and containers mostly log in UTC, and their logs are read
+  elsewhere.
+- **The zone is process-wide and set once, before the first source opens,**
+  because every line on every thread is parsed with it. Its offsets are
+  worked out up front into a small table (1970 to 2200), so a zone with
+  daylight saving time costs one binary search per line. When clocks go back
+  an hour comes twice, and a log without zones can't say which one it means:
+  hem takes the first.
+- Year-less syslog timestamps use the current year, or the year before when
+  that would put the line more than a day in the future: in January, `Dec
+  31` was last year.
 - **Smart case looks at letters, not escapes.** `timeout\W` is all
   lower-case; the `W` names a character class. Group names and flags do not
   count either.

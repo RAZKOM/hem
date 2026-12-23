@@ -886,3 +886,151 @@ fn piped_lines_are_printed_as_they_arrive() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+/// Run hem with `TZ` set, so that `local` means the same everywhere.
+fn run_in_zone(tz: &str, args: &[&str]) -> (i32, String, String) {
+    let out = hem()
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("TZ", tz)
+        .output()
+        .expect("run hem");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// US Eastern time, spelled out so that no zone database is needed.
+const EASTERN: &str = "EST5EDT,M3.2.0,M11.1.0";
+
+#[test]
+fn tz_local_reads_times_without_a_zone_as_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("a.log");
+    std::fs::write(
+        &log,
+        "2026-01-15 12:00:00 INFO winter\n\
+         2026-07-15 12:00:00 INFO summer\n\
+         2026-07-15T12:00:00Z INFO zulu\n",
+    )
+    .unwrap();
+    let log = log.to_str().unwrap();
+    let shown = |more: &[&str]| {
+        let mut args = vec![log, "--plain"];
+        args.extend(more);
+        let (code, out, err) = run_in_zone(EASTERN, &args);
+        assert_eq!(code, 0, "{err}");
+        out.lines()
+            .map(|l| l.rsplit(' ').next().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // Noon was 17:00Z in January and 16:00Z in July.
+    let jan = ["--since", "2026-01-15T16:59:00Z"];
+    assert_eq!(
+        shown(
+            &[
+                &jan[..],
+                &["--until", "2026-01-15T17:01:00Z"],
+                &["--tz", "local"]
+            ]
+            .concat()
+        ),
+        ["winter"]
+    );
+    let jul = ["--since", "2026-07-15T15:59:00Z"];
+    assert_eq!(shown(&[&jul[..], &["--tz", "local"]].concat()), ["summer"]);
+    // A typed time without a zone is a local one too.
+    assert_eq!(
+        shown(&["--since", "2026-07-15 11:59", "--tz", "local"]),
+        ["summer"]
+    );
+    // UTC stays the default, whatever the computer's zone.
+    assert!(shown(&jul).is_empty());
+    assert_eq!(shown(&["--since", "2026-07-15 11:59"]), ["summer", "zulu"]);
+}
+
+#[test]
+fn a_relative_time_fits_a_log_in_another_zone() {
+    use hem_core::timestamp::{format_ms, TsDisplay};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("a.log");
+    // Clocks at UTC-5: five minutes and two hours ago.
+    let at = |ago_min: i64| format_ms(now - (300 + ago_min) * 60_000, TsDisplay::Iso, None);
+    std::fs::write(&log, format!("{} old\n{} new\n", at(120), at(5))).unwrap();
+    let log = log.to_str().unwrap();
+    let (_, out, err) = run(&[log, "--plain", "--since", "15m", "--tz", "-05:00"]);
+    assert!(out.contains("new") && !out.contains("old"), "{out}{err}");
+    let (_, out, _) = run(&[log, "--plain", "--since", "15m"]);
+    assert_eq!(out, "", "read as UTC, both are hours ago");
+}
+
+#[test]
+fn tz_puts_merged_logs_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().join("here.log");
+    let there = dir.path().join("there.log");
+    std::fs::write(
+        &here,
+        "2026-10-13 12:00:00 one\n2026-10-13 13:00:00 three\n",
+    )
+    .unwrap();
+    std::fs::write(&there, "2026-10-13T10:30:00Z two\n").unwrap();
+    let files = [here.to_str().unwrap(), there.to_str().unwrap()];
+    let order = |more: &[&str]| {
+        let (code, out, err) = run(&[&files[..], &["--merge", "--plain"], more].concat());
+        assert_eq!(code, 0, "{err}");
+        out.lines()
+            .map(|l| l.rsplit(' ').next().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&["--tz", "+02:00"]), ["one", "two", "three"]);
+    assert_eq!(order(&[]), ["two", "one", "three"]);
+}
+
+#[test]
+fn tz_comes_from_the_flag_then_the_session_then_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("a.log");
+    std::fs::write(&log, "2026-10-13 12:00:00 x\n").unwrap();
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "[defaults]\ntimezone = \"+02:00\"\n").unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("inc.toml"),
+        format!(
+            "version = 1\ntimezone = \"+03:00\"\n\n[[files]]\npath = {:?}\n",
+            log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    // Is the line's time the same as this instant?
+    let reads_as = |instant: &str, more: &[&str]| {
+        let out = hem()
+            .args([log.to_str().unwrap(), "--plain", "--config"])
+            .arg(&cfg)
+            .args(["--since", instant, "--until", instant])
+            .args(more)
+            .env("HEM_SESSION_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        !out.stdout.is_empty()
+    };
+    assert!(reads_as("2026-10-13T10:00:00Z", &[]));
+    assert!(reads_as("2026-10-13T09:00:00Z", &["--session", "inc"]));
+    assert!(reads_as(
+        "2026-10-13T12:00:00Z",
+        &["--session", "inc", "--tz", "utc"]
+    ));
+
+    let (code, _, err) = run(&[log.to_str().unwrap(), "--plain", "--tz", "Mars"]);
+    assert_eq!(code, 2, "a usage error");
+    assert!(err.contains("Mars") && err.contains("+02:00"), "{err}");
+}

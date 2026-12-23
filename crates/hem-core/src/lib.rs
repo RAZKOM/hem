@@ -26,6 +26,7 @@ pub mod source;
 pub mod timeline;
 pub mod timestamp;
 pub mod view;
+pub mod zone;
 
 pub use error::{Error, Result};
 pub use level::Level;

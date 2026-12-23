@@ -1,13 +1,16 @@
 //! Timestamp detection and parsing.
 //!
 //! All timestamps are normalised to **milliseconds since the Unix epoch**.
-//! Timestamps without a zone are treated as UTC; hem only needs them to be
-//! mutually consistent for ordering, bucketing and `--since/--until`, and
-//! the original text is what gets displayed.
+//! Timestamps without a zone are treated as UTC unless another zone is set
+//! (see [`crate::zone`]); hem only needs them to be mutually consistent for
+//! ordering, bucketing and `--since/--until`, and the original text is what
+//! gets displayed.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
+use jiff::{tz::TimeZone, Timestamp};
+
+use crate::zone;
 
 /// A detected timestamp: epoch milliseconds plus the byte span in the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,18 +139,18 @@ fn parse_time(buf: &[u8], at: usize) -> Option<(i64, usize)> {
 }
 
 /// Parse an optional zone suffix (`Z`, `+02:00`, `-0500`, ` +0000`).
-/// Returns (offset_ms, end).
-fn parse_zone(buf: &[u8], at: usize) -> (i64, usize) {
+/// Returns (milliseconds east of UTC, end).
+pub(crate) fn parse_zone(buf: &[u8], at: usize) -> (Option<i64>, usize) {
     let mut i = at;
     let spaced = buf.get(i) == Some(&b' ') && matches!(buf.get(i + 1), Some(b'+') | Some(b'-'));
     if spaced {
         i += 1;
     }
     match buf.get(i) {
-        Some(b'Z') | Some(b'z') => (0, i + 1),
+        Some(b'Z') | Some(b'z') => (Some(0), i + 1),
         Some(sign @ (b'+' | b'-')) => {
             let Some(h) = num(buf, i + 1, 2) else {
-                return (0, at);
+                return (None, at);
             };
             let mut j = i + 3;
             if buf.get(j) == Some(&b':') {
@@ -161,13 +164,20 @@ fn parse_zone(buf: &[u8], at: usize) -> (i64, usize) {
             // After a space only a full offset counts: in
             // `10:02:11 -10 degrees` the `-10` is the message.
             if h > 14 || m > 59 || (spaced && minutes.is_none()) {
-                return (0, at);
+                return (None, at);
             }
             let off = (h as i64 * 3600 + m as i64 * 60) * 1000;
-            (if *sign == b'+' { -off } else { off }, j)
+            (Some(if *sign == b'+' { off } else { -off }), j)
         }
-        _ => (0, at),
+        _ => (None, at),
     }
+}
+
+/// Epoch milliseconds of a clock reading (given as if it were UTC), with
+/// the offset that came with it or else the one of the zone in use.
+#[inline]
+fn to_epoch(wall_ms: i64, offset: Option<i64>) -> i64 {
+    wall_ms - offset.unwrap_or_else(|| zone::offset_ms(wall_ms))
 }
 
 /// ISO 8601 / RFC 3339 / `YYYY-MM-DD HH:MM:SS[,fff]` / `YYYY/MM/DD`.
@@ -191,7 +201,7 @@ fn parse_iso(buf: &[u8], at: usize) -> Option<Ts> {
         Some(b'T') | Some(b't') | Some(b' ') | Some(b'_') => i += 1,
         _ => {
             return Some(Ts {
-                ms: date_ms,
+                ms: to_epoch(date_ms, None),
                 start: at,
                 end: i,
             })
@@ -199,14 +209,14 @@ fn parse_iso(buf: &[u8], at: usize) -> Option<Ts> {
     }
     let Some((tod, end)) = parse_time(buf, i) else {
         return Some(Ts {
-            ms: date_ms,
+            ms: to_epoch(date_ms, None),
             start: at,
             end: at + 10,
         });
     };
     let (off, end) = parse_zone(buf, end);
     Some(Ts {
-        ms: date_ms + tod + off,
+        ms: to_epoch(date_ms + tod, off),
         start: at,
         end,
     })
@@ -229,7 +239,7 @@ fn parse_clf(buf: &[u8], at: usize) -> Option<Ts> {
     let (tod, end) = parse_time(buf, at + 12)?;
     let (off, end) = parse_zone(buf, end);
     Some(Ts {
-        ms: days_from_civil(y, mo, d) * 86_400_000 + tod + off,
+        ms: to_epoch(days_from_civil(y, mo, d) * 86_400_000 + tod, off),
         start: at,
         end,
     })
@@ -303,7 +313,7 @@ fn parse_syslog(buf: &[u8], at: usize, default_year: i64) -> Option<Ts> {
         return None;
     }
     let (off, end) = parse_zone(buf, end);
-    let in_year = |y: i64| days_from_civil(y, mo, d) * 86_400_000 + tod + off;
+    let in_year = |y: i64| to_epoch(days_from_civil(y, mo, d) * 86_400_000 + tod, off);
     let mut ms = in_year(y);
     if !year_given && valid_date(y - 1, mo, d) && in_the_future(ms) {
         ms = in_year(y - 1);
@@ -428,7 +438,7 @@ pub fn parse_user(s: &str) -> Option<i64> {
         return Some(now);
     }
     if s.eq_ignore_ascii_case("today") {
-        return Some(today());
+        return Some(to_epoch(today(), None));
     }
     if let Some(ms) = parse_relative(s) {
         return Some(now - ms);
@@ -442,15 +452,15 @@ pub fn parse_user(s: &str) -> Option<i64> {
     // Time of day only: today at that time.
     if let Some((tod, end)) = parse_time(b, 0) {
         if end == b.len() {
-            return Some(today() + tod);
+            return Some(to_epoch(today() + tod, None));
         }
     }
     None
 }
 
-/// Midnight of the current date.
+/// Midnight of the current date, as a clock reading.
 fn today() -> i64 {
-    let d = ZonedDateTime::now().date();
+    let d = Timestamp::now().to_zoned_datetime(zone::calendar()).date();
     days_from_civil(d.year() as i64, d.month() as u32, d.day() as u32) * 86_400_000
 }
 
@@ -478,9 +488,10 @@ pub enum TsDisplay {
     /// Show the original text from the line.
     #[default]
     Original,
-    /// `HH:MM:SS.mmm`
+    /// `HH:MM:SS.mmm`, in the same zone as `Iso`.
     Time,
-    /// `YYYY-MM-DD HH:MM:SS.mmm` in UTC.
+    /// `YYYY-MM-DD HH:MM:SS.mmm` in the zone given to hem
+    /// ([`crate::zone`]), or UTC.
     Iso,
     /// `YYYY-MM-DD HH:MM:SS.mmm` in local time.
     Local,
@@ -496,8 +507,8 @@ pub fn format_ms(ms: i64, style: TsDisplay, origin: Option<i64>) -> String {
             .unwrap_or_default()
     };
     match style {
-        TsDisplay::Original | TsDisplay::Iso => show(TimeZone::UTC, "%Y-%m-%d %H:%M:%S%.3f"),
-        TsDisplay::Time => show(TimeZone::UTC, "%H:%M:%S%.3f"),
+        TsDisplay::Original | TsDisplay::Iso => show(zone::display(), "%Y-%m-%d %H:%M:%S%.3f"),
+        TsDisplay::Time => show(zone::display(), "%H:%M:%S%.3f"),
         TsDisplay::Local => show(TimeZone::system(), "%Y-%m-%d %H:%M:%S%.3f"),
         TsDisplay::Relative => {
             let rel = ms - origin.unwrap_or(ms);
@@ -506,6 +517,18 @@ pub fn format_ms(ms: i64, style: TsDisplay, origin: Option<i64>) -> String {
             format!("{sign}{}.{:03}s", rel / 1000, rel % 1000)
         }
     }
+}
+
+/// An exact instant as text that [`parse_user`] reads back the same in any
+/// zone: like [`TsDisplay::Iso`], with the offset.
+pub fn format_instant(ms: i64) -> String {
+    Timestamp::from_millisecond(ms)
+        .map(|t| {
+            t.to_zoned_datetime(zone::display())
+                .strftime("%Y-%m-%d %H:%M:%S%.3f%:z")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// Human-friendly short form for axis labels: picks a precision suited to
@@ -521,12 +544,14 @@ pub fn format_axis(ms: i64, span_ms: i64) -> String {
     } else {
         "%H:%M:%S%.3f"
     };
-    t.strftime(format).to_string()
+    t.to_zoned_datetime(zone::display())
+        .strftime(format)
+        .to_string()
 }
 
 /// Current year, used for year-less syslog timestamps.
 pub fn current_year() -> i64 {
-    ZonedDateTime::now().year() as i64
+    Timestamp::now().to_zoned_datetime(zone::calendar()).year() as i64
 }
 
 #[cfg(test)]
@@ -718,6 +743,13 @@ mod tests {
         assert_eq!(format_axis(t, 3 * 86_400_000), "03-07 04:05");
         assert_eq!(format_axis(t, 3_600_000), "04:05:06");
         assert_eq!(format_axis(t, 1_000), "04:05:06.070");
+    }
+
+    #[test]
+    fn an_instant_as_text_reads_back_the_same() {
+        let t = civil_to_ms(2026, 10, 13, 10, 2, 11, 204);
+        assert_eq!(format_instant(t), "2026-10-13 10:02:11.204+00:00");
+        assert_eq!(parse_user(&format_instant(t)), Some(t));
     }
 
     #[test]

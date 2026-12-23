@@ -97,9 +97,21 @@ Set it in the filter editor (`F`) or with `--since` / `--until`.
 | `Oct 13 10:30:00` | syslog form |
 | `1760351400` | epoch seconds (millis work too) |
 
-Timestamps without a time zone are treated as UTC. That goes for the log as
-well: if it is written in local time without a zone, `15m` and `now` are off
-by your UTC offset, so give the time as the log shows it (`10:30`) instead.
+Timestamps without a time zone are treated as UTC, in the log and in what
+you type. If a log is written in local time without saying so, `15m` and
+`now` are then off by your UTC offset, and merging it with a log that does
+name its zone puts lines in the wrong order. Say what the zone is:
+
+| `--tz` | Times without a zone are in |
+|---|---|
+| `utc` | UTC (the default) |
+| `local` | this computer's zone, with daylight saving time |
+| `+02:00`, `-0500` | that offset, all year |
+
+`timezone = "local"` under `[defaults]` in the config makes it permanent.
+Timestamps that name a zone (`Z`, `+0000`) and epoch numbers are exact and
+not affected. The timeline, and timestamps shown as `time` or `iso`, use the
+same zone, so they match what the log says.
 
 Dates without a year (syslog) are taken to be the most recent ones: read in
 January, `Dec 31` is last year's.

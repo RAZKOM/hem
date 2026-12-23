@@ -402,6 +402,12 @@ fn help(app: &mut App, frame: &mut Frame, area: Rect, scroll: usize) {
         lines.push(Line::from(""));
     }
     lines.push(Line::from(Span::styled(" Filters", theme.title_style())));
+    let no_zone = match hem_core::zone::current() {
+        Some(z) if z != hem_core::zone::Zone::UTC => z.to_string(),
+        _ => "UTC".to_string(),
+    };
+    let time =
+        format!("   time: 15m · 2h · today · 10:30 · 2026-10-13T10:30:00Z (no zone = {no_zone})");
     for l in [
         "   filters hide lines; search (/) and highlight (*) only mark them",
         "   all filters must hold (AND); for OR use one regex: timeout|refused",
@@ -409,12 +415,12 @@ fn help(app: &mut App, frame: &mut Frame, area: Rect, scroll: usize) {
         "   field filters: status>=500  user=bob  ctx.user=bob  msg~time.?out  trace_id?",
         "   not sure of a key's name? Enter on a line lists its fields",
         "   filter editor (F): several entries per row separated by &&",
-        "   time: 15m · 2h · today · 10:30 · 2026-10-13T10:30:00Z (no zone = UTC)",
+        time.as_str(),
         "   go to: 1234 (line) · 50% · 10:30 · 2026-10-13T10:30:00Z · 15m (ago)",
         "   templates view: Enter shows a template's occurrences; sort ascending to find rare lines",
         "   full guide: github.com/RAZKOM/hem/blob/main/docs/filtering.md",
     ] {
-        lines.push(Line::from(Span::raw(l)));
+        lines.push(Line::from(Span::raw(l.to_string())));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(" Pins", theme.title_style())));

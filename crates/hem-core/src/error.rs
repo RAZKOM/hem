@@ -23,6 +23,10 @@ pub enum Error {
     UnknownFormat(String),
     #[error("cannot parse time `{0}`")]
     BadTime(String),
+    #[error("unknown time zone `{0}` (expected local, utc or an offset like +02:00)")]
+    BadZone(String),
+    #[error("cannot tell the local time zone: {0}")]
+    NoLocalZone(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
